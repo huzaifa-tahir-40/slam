@@ -1,120 +1,118 @@
-import rclpy
-from rclpy.node import Node
-from geometry_msgs.msg import PoseWithCovarianceStamped
-from tf_transformations import euler_from_quaternion
-from std_msgs.msg import Float64MultiArray
-from geometry_msgs.msg import Vector3
+"""
+CSV logger for the EKF nodes.
+
+One row per filter output, plain numeric columns (easy to load with numpy / MATLAB):
+
+  time, stamp, x, y, yaw, P_xx, P_yy, P_tt, P_xy, P_xt, P_yt,
+  K_11 .. K_33, innov_x, innov_y, innov_yaw, nis, accepted, v_ekf, omega_ekf
+"""
 import csv
-import os
 import datetime
+import os
+
 import numpy as np
 
+import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from geometry_msgs.msg import PoseWithCovarianceStamped, Vector3
+from std_msgs.msg import Float64MultiArray
+
+from ekf_pkg.utils import stamp_to_sec, workspace_dir, yaw_from_quaternion
+
+
 class Logger(Node):
+
+    NODE_NAME = 'ekf_logger'
+    POSE_TOPIC = '/ekf_pred'
+
     def __init__(self):
-        super().__init__('logger')
-        
-        self.x = 0.0
-        self.y = 0.0
-        self.z = 0.0
-        self.cov = None        
-        self.robot_received = False
-        
-        self.K = None
-        self.innovation = None
-        self.param_received = False
-        
+        super().__init__(self.NODE_NAME)
+
+        self.declare_parameter('pose_topic', self.POSE_TOPIC)
+        self.declare_parameter('logs_dir', os.path.join(workspace_dir(), 'my_logs', 'ekf_logs'))
+        pose_topic = self.get_parameter('pose_topic').value
+        logs_dir = os.path.expanduser(self.get_parameter('logs_dir').value)
+
+        self.K = np.full(9, np.nan)
+        self.innovation = np.full(3, np.nan)
+        self.nis = float('nan')
+        self.accepted = float('nan')
         self.v = 0.0
         self.omega = 0.0
-        
+
         # Subscribe to ekf to get current Pose
-        self.ekf_sub = self.create_subscription(                   # subscribe to ekf
-            PoseWithCovarianceStamped,
-            '/ekf_pred',
-            self.ekf_callback,
-            100
-        )
-        
+        self.ekf_sub = self.create_subscription(
+            PoseWithCovarianceStamped, pose_topic, self.ekf_callback, 100)
         # Subscribe to ekf parameters
         self.ekf_param_sub = self.create_subscription(
-            Float64MultiArray,
-            '/ekf_param',
-            self.ekf_param_callback,
-            10
-        )
-        
+            Float64MultiArray, '/ekf_param', self.ekf_param_callback, 100)
         # Subscribe to velocities
-        self.ekf_vel_sub = self.create_subscription(
-            Vector3,
-            '/ekf_vel',
-            self.ekf_vel_callback,
-            10
-        )
-        
-        logs_dir = os.path.expanduser('~/apf_ws/my_logs/ekf_logs')
+        self.ekf_vel_sub = self.create_subscription(Vector3, '/ekf_vel', self.ekf_vel_callback, 100)
+
         os.makedirs(logs_dir, exist_ok=True)
         timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-        filename = f'ekg_log_{timestamp}.csv'
-        filepath = os.path.join(logs_dir, filename)
-        
+        filepath = os.path.join(logs_dir, f'ekf_log_{timestamp}.csv')
+
         self.file = open(filepath, 'w', newline='')
         self.writer = csv.writer(self.file)
-        self.writer.writerow([
-            'time',
-            'x', 'y', 'yaw', 'cov_prop', 'K_gain', 'innovation', 'v_ekf', 'omega_ekf'
-        ])
+        self.writer.writerow(
+            ['time', 'stamp', 'x', 'y', 'yaw', 'P_xx', 'P_yy', 'P_tt', 'P_xy', 'P_xt', 'P_yt']
+            + [f'K_{i}{j}' for i in (1, 2, 3) for j in (1, 2, 3)]
+            + ['innov_x', 'innov_y', 'innov_yaw', 'nis', 'accepted', 'v_ekf', 'omega_ekf'])
+        self.rows = 0
+        self.get_logger().info(f'Logging {pose_topic} to {filepath}')
 
-        self.timer = self.create_timer(
-            0.05,   # 20 Hz
-            self.log_data
-        )
-
-    
     def ekf_callback(self, msg):
-    
-        self.x = msg.pose.pose.position.x
-        self.y = msg.pose.pose.position.y
-        _, _, self.yaw = euler_from_quaternion([ msg.pose.pose.orientation.x, msg.pose.pose.orientation.y, msg.pose.pose.orientation.z, msg.pose.pose.orientation.w ])
-        self.cov = msg.pose.covariance
-        self.robot_received = True
-    
+        cov = np.asarray(msg.pose.covariance).reshape(6, 6)
+        self.writer.writerow([
+            self.get_clock().now().nanoseconds / 1e9,
+            stamp_to_sec(msg.header.stamp),
+            msg.pose.pose.position.x, msg.pose.pose.position.y,
+            yaw_from_quaternion(msg.pose.pose.orientation),
+            cov[0, 0], cov[1, 1], cov[5, 5], cov[0, 1], cov[0, 5], cov[1, 5],
+            *self.K, *self.innovation, self.nis, self.accepted, self.v, self.omega,
+        ])
+        self.rows += 1
+        if self.rows % 20 == 0:
+            self.file.flush()
+
     def ekf_param_callback(self, msg):
-    
-        data = np.array(msg.data)
-        self.K = data[:4].reshape(2,2)
+        # layout published by the EKF nodes: K (3x3, row major), innovation (3), NIS, accepted.
+        # (The original logger read K as data[:4].reshape(2, 2): a corner of the 3x3 gain.)
+        data = np.asarray(msg.data, dtype=float)
+        if data.size < 12:
+            return
+        self.K = data[:9]
         self.innovation = data[9:12]
-        self.param_received = True
-    
+        self.nis = float(data[12]) if data.size > 12 else float('nan')
+        self.accepted = float(data[13]) if data.size > 13 else float('nan')
+
     def ekf_vel_callback(self, msg):
-        
         self.v = msg.x
         self.omega = msg.y
-        
-    def log_data(self):
-        if not (self.robot_received and self.param_received):
-            return
-
-        time = self.get_clock().now().nanoseconds / 1e9
-
-        self.writer.writerow([
-            time,
-            self.x, self.y, self.yaw, self.cov, self.K, self.innovation, self.v, self.omega
-        ])
-        self.file.flush()
 
     def destroy_node(self):
-        self.file.close()
+        if not self.file.closed:
+            self.file.close()
         super().destroy_node()
+
 
 def main(args=None):
     rclpy.init(args=args)
     node = Logger()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except Exception:
+        # while the context is being shut down rcl may raise RCLError from the wait set
+        if rclpy.ok():
+            raise
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
+
 
 if __name__ == '__main__':
     main()

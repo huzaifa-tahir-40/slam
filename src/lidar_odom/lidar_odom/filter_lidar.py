@@ -1,5 +1,6 @@
 import numpy as np
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy, QoSDurabilityPolicy
 from sensor_msgs.msg import LaserScan
@@ -18,6 +19,10 @@ class LidarFilterNode(Node):
         self.declare_parameter('disable_range_gate', True)
         self.declare_parameter('mad_window', 5)
         self.declare_parameter('mad_k', 3.5)
+        # smallest range standard deviation the MAD test may assume: floor + ratio * range.
+        # LDS-01/02 are specified at about +-1 cm close up and a few percent further out.
+        self.declare_parameter('mad_noise_floor', 0.01)
+        self.declare_parameter('mad_noise_ratio', 0.01)
         self.declare_parameter('isolation_radius', 0.06)
         self.declare_parameter('isolation_min_neighbors', 1)
         self.declare_parameter('isolation_arc_factor', 3.0)
@@ -33,6 +38,8 @@ class LidarFilterNode(Node):
         self.disable_range_gate = bool(p('disable_range_gate').value)
         self.mad_window = int(p('mad_window').value)
         self.mad_k = float(p('mad_k').value)
+        self.mad_noise_floor = float(p('mad_noise_floor').value)
+        self.mad_noise_ratio = float(p('mad_noise_ratio').value)
         self.isolation_radius = float(p('isolation_radius').value)
         self.isolation_min_neighbors = int(p('isolation_min_neighbors').value)
         self.isolation_arc_factor = float(p('isolation_arc_factor').value)
@@ -80,12 +87,16 @@ class LidarFilterNode(Node):
             valid = np.isfinite(ranges) & (ranges >= rmin) & (ranges <= rmax)
         c1 = int(valid.sum())
 
+        # a scan that covers the whole revolution is circular: the first and the last ray
+        # are neighbours, so the windows below wrap around instead of stopping at the ends
+        circular = n > 2 and abs(abs(n * msg.angle_increment) - 2.0 * np.pi) < 0.2
+
         # ---- stage 2: windowed MAD outlier rejection ----
-        valid = self._mad_filter(ranges, valid)
+        valid = self._mad_filter(ranges, valid, circular)
         c2 = int(valid.sum())
 
         # ---- stage 3: isolated-point removal (Cartesian neighbor check) ----
-        valid = self._isolation_filter(ranges, valid, msg.angle_min, msg.angle_increment)
+        valid = self._isolation_filter(ranges, valid, msg.angle_min, msg.angle_increment, circular)
         c3 = int(valid.sum())
 
         # ---- stage 4: optional temporal consistency check ----
@@ -124,7 +135,7 @@ class LidarFilterNode(Node):
         self.pub.publish(out)
 
     # ------------------------------------------------------------------
-    def _mad_filter(self, ranges: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    def _mad_filter(self, ranges: np.ndarray, valid: np.ndarray, circular: bool = False) -> np.ndarray:
         """Reject points whose range deviates too far from the median of a
         local sliding window, scaled by that window's MAD. Using a local
         window (rather than one MAD over the whole scan) lets the threshold
@@ -136,10 +147,11 @@ class LidarFilterNode(Node):
 
         out = valid.copy()
         idx_valid = np.where(valid)[0]
-        # Work on the array of valid ranges only, with padding by edge
-        # replication so points near the scan boundary still get a window.
-        padded = np.pad(ranges, (w, w), mode='edge')
-        padded_valid = np.pad(valid, (w, w), mode='edge')
+        # Pad so points near the scan boundary still get a full window: wrap
+        # around for a 360 degree scan, replicate the edge otherwise.
+        mode = 'wrap' if circular and n > 2 * w else 'edge'
+        padded = np.pad(ranges, (w, w), mode=mode)
+        padded_valid = np.pad(valid, (w, w), mode=mode)
 
         for i in idx_valid:
             lo = i  # i - w + w (offset by pad width w)
@@ -150,15 +162,23 @@ class LidarFilterNode(Node):
                 continue  # not enough neighbors to judge, leave as-is
             med = np.median(wv)
             mad = np.median(np.abs(wv - med))
-            # 0.6745 makes MAD a consistent estimator of std under normality
-            sigma = mad / 0.6745 if mad > 1e-9 else 1e-6
+            # 0.6745 makes MAD a consistent estimator of std under normality.
+            #
+            # The MAD is exactly 0 whenever more than half of the window holds the same
+            # value - which happens all the time, because the LiDAR quantises ranges to
+            # 1 mm (and a simulated wall is noise free).  The original fallback
+            # (sigma = 1e-6) then rejected every point that differed from the median by
+            # more than 3.5 micrometres, i.e. perfectly good neighbours 1 mm away.  The
+            # scale estimate is therefore never allowed below the sensor's own noise.
+            sigma = max(mad / 0.6745, self.mad_noise_floor + self.mad_noise_ratio * med)
             if abs(ranges[i] - med) > self.mad_k * sigma:
                 out[i] = False
         return out
 
     # ------------------------------------------------------------------
     def _isolation_filter(self, ranges: np.ndarray, valid: np.ndarray,
-                           angle_min: float, angle_increment: float) -> np.ndarray:
+                           angle_min: float, angle_increment: float,
+                           circular: bool = False) -> np.ndarray:
         """Reject a point if it has too few Cartesian neighbors within an
         adaptive radius among its immediate angular neighbors. Catches
         single-ray spurious returns (dust, specular reflections) that pass
@@ -180,7 +200,7 @@ class LidarFilterNode(Node):
         ys = r * np.sin(angles)
         # per-point adaptive radius: max(floor, arc_factor * expected spacing)
         radii = np.maximum(self.isolation_radius,
-                            self.isolation_arc_factor * angle_increment * r)
+                            self.isolation_arc_factor * abs(angle_increment) * r)
 
         out = valid.copy()
         k = 3  # check up to 3 rays on each side (cheap local check, O(n))
@@ -189,6 +209,8 @@ class LidarFilterNode(Node):
             neighbor_count = 0
             for d in range(1, k + 1):
                 for jj in (j - d, j + d):
+                    if circular and m > 2 * k:
+                        jj %= m
                     if 0 <= jj < m:
                         dist = np.hypot(xs[j] - xs[jj], ys[j] - ys[jj])
                         if dist <= radii[j]:
@@ -202,6 +224,11 @@ class LidarFilterNode(Node):
         """Only meaningful once a few frames have accumulated; if a ray was
         invalid in >= temporal_max_disagree of the recent frames, cut it
         even if this frame's checks passed it (guards against flicker)."""
+        # The LDS-02 does not deliver the same number of rays every revolution (226-233
+        # in the recorded bag); frames of different length cannot be compared ray by ray
+        # (np.stack would raise), so the history restarts whenever the length changes.
+        if self._history and self._history[-1].shape[0] != valid.shape[0]:
+            self._history.clear()
         self._history.append(valid.copy())
         if len(self._history) < self._history.maxlen:
             return valid  # not enough history yet, don't over-filter early on
@@ -218,11 +245,15 @@ def main(args=None):
     node = LidarFilterNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except Exception:
+        # while the context is being shut down rcl may raise RCLError from the wait set
+        if rclpy.ok():
+            raise
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

@@ -1,19 +1,59 @@
+"""
+Map loader: loads the saved point map and keeps it aligned with the robot.
+
+Frames and what is published
+----------------------------
+  "map"   the saved map after it has been anchored with the initial pose
+          (eq. 4.1):   p = R_i^T (p_csv - t_i)   composed with the odometry pose
+          at that moment, so that at the instant of anchoring the "map" frame
+          and the "odom" frame coincide.  This cloud never moves again; it is
+          what ICP registers against.
+              -> /map_reference   (latched)
+
+  "odom"  the frame of the wheel odometry, in which RViz draws the laser scan.
+          Odometry drifts, so the map has to be moved to stay on top of the
+          scan ("transforming the map to match the scan", report 4.1.1).  With
+          T_icp the pose of the robot in "map" and T_odom its odometry pose at
+          the SAME stamp, the correction is
+
+              C_k = T_odom(k) * T_icp(k)^-1 ,        p_odom = C_k p_map
+
+          which is the closed form of the recursion  p+ = R^T (p- - t)  of the
+          report with (R, t) = C_(k-1) * C_k^-1 the ICP increment of step k.
+              -> /map_pointcloud  (display, frame "odom")
+              -> TF  map -> odom  (= C_k^-1)
+
+Why two topics: the original node re-published the moved map on the very topic
+ICP used as its reference, and always re-derived it from the untouched CSV
+points.  The pose ICP returned was then relative to the *moved* map but applied
+to the *original* one, so the map flipped between two positions on every scan
+and dragged ICP (and the EKF) with it.
+
+update_mode
+-----------
+  "map"   (default) move the map onto the scan, as described above.
+  "scan"  leave the map where it is and publish the scan transformed into the
+          map frame instead (eq. 4.2):  p_map = t + R p_scan  -> /scan_transformed
+"""
+import math
+import os
+from collections import deque
+
+import numpy as np
+
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy
-from sensor_msgs.msg import PointCloud2
+from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy, qos_profile_sensor_data
+from sensor_msgs.msg import PointCloud2, LaserScan
 from sensor_msgs_py import point_cloud2
 from std_msgs.msg import Header
-from geometry_msgs.msg import PoseWithCovarianceStamped
-from tf_transformations import euler_from_quaternion
-from geometry_msgs.msg import TransformStamped
-from sensor_msgs.msg import LaserScan
-from rclpy.qos import qos_profile_sensor_data
+from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
 from nav_msgs.msg import Odometry
-import numpy as np
-import math
-import csv
-import os
+
+from lidar_odom.se2 import (PoseBuffer, load_map_csv, scan_to_points, se2_apply, se2_between,
+                            se2_compose, se2_inverse, stamp_to_sec, workspace_dir, wrap_angle,
+                            yaw_from_quaternion)
 
 
 class MapLoaderNode(Node):
@@ -21,315 +61,262 @@ class MapLoaderNode(Node):
     def __init__(self):
         super().__init__('map_loader_node')
 
-        self.declare_parameter('csv_path', os.path.expanduser('~/apf_ws/map.csv'))
-        self.declare_parameter('frame_id', 'odom')   # matches ICP node's save frame
-        self.declare_parameter('has_header', True)   # ICP save_map writes 'x,y' header
-        self.declare_parameter('update_mode', 'map')        
-        
-        csv_path = self.get_parameter('csv_path').value
-        self.frame_id = self.get_parameter('frame_id').value
-        has_header = self.get_parameter('has_header').value
-        
-        self.update_mode = self.get_parameter('update_mode').value
-        self.points = self.load_csv(csv_path, has_header)
-        self.original_points = self.points.copy()               # to transform the map
-        self.get_logger().info(f'Loaded {len(self.points)} points from {csv_path}')
-        
-        self.init_x = 0.0
-        self.init_y = 0.0
-        self.init_yaw = 0.0
+        self.declare_parameter('csv_path', os.path.join(workspace_dir(), 'map.csv'))
+        self.declare_parameter('frame_id', 'odom')            # frame of the display map
+        self.declare_parameter('map_frame', 'map')            # frame of the reference map
+        self.declare_parameter('has_header', True)
+        self.declare_parameter('update_mode', 'map')          # 'map' or 'scan'
+        self.declare_parameter('pose_topic', '/icp/pose')     # map-frame pose used for the update
+        self.declare_parameter('odom_topic', '/odom')
+        self.declare_parameter('scan_topic', '/scan_filtered')
+        self.declare_parameter('require_initial_pose', False)  # True: stay silent until /initialpose
+        self.declare_parameter('publish_tf', True)            # broadcast map -> odom
+        self.declare_parameter('smoothing', 0.3)              # 1.0 = take every ICP result as is
+        self.declare_parameter('min_update_trans', 0.003)     # republish only if the map moved [m]
+        self.declare_parameter('min_update_rot', 0.002)       # ... or turned [rad]
+        self.declare_parameter('max_update_rate', 5.0)        # [Hz]
+        self.declare_parameter('lidar_offset_x', -0.032)
+
+        gp = self.get_parameter
+        csv_path = os.path.expanduser(gp('csv_path').value)
+        self.frame_id = gp('frame_id').value
+        self.map_frame = gp('map_frame').value
+        self.update_mode = gp('update_mode').value
+        self.require_initial_pose = bool(gp('require_initial_pose').value)
+        self.publish_tf = bool(gp('publish_tf').value)
+        self.smoothing = min(1.0, max(0.01, float(gp('smoothing').value)))
+        self.min_update_trans = float(gp('min_update_trans').value)
+        self.min_update_rot = float(gp('min_update_rot').value)
+        self.min_update_period = 1.0 / max(1e-3, float(gp('max_update_rate').value))
+        self.lidar_offset_x = float(gp('lidar_offset_x').value)
+        if self.update_mode not in ('map', 'scan'):
+            self.get_logger().warn(f"Unknown update_mode '{self.update_mode}', using 'map'.")
+            self.update_mode = 'map'
+
+        if not os.path.isfile(csv_path):
+            raise FileNotFoundError(
+                f"Map file '{csv_path}' not found. Pass it with "
+                f"--ros-args -p csv_path:=/path/to/map.csv or set the SLAM_WS environment variable "
+                f"to the workspace that contains map.csv.")
+        self.csv_points = load_map_csv(csv_path, bool(gp('has_header').value))   # (N, 2), as saved
+        self.get_logger().info(f'Loaded {len(self.csv_points)} points from {csv_path}')
+
+        # T_map<-csv : anchors the saved map (identity until an initial pose arrives)
+        self.anchor = (0.0, 0.0, 0.0)
+        self.ref_points = self.csv_points.copy()      # reference map, "map" frame
+        # C = T_odom<-map : odometry drift correction, updated recursively from ICP
+        self.correction = (0.0, 0.0, 0.0)
+        self.published_correction = None
+        self.last_display_time = -1e9
+        self.anchored = False
         self.init_received = False
-        self.icp_received = False
-        self.map_transformed = False
-        
-        self.point_x = 0.0
-        self.point_y = 0.0
-        self.point_yaw = 0.0
-        
-        self.odom_x = 0.0
-        self.odom_y = 0.0
-        self.odom_yaw = 0.0
-        self.odom_received = False
-        
+
+        self.odom_buf = PoseBuffer(max_age=5.0)
+        self.scans = deque(maxlen=20)                 # recent scans, for update_mode == 'scan'
+        self.n_updates = 0
+
+        latched = QoSProfile(depth=1, reliability=QoSReliabilityPolicy.RELIABLE,
+                             durability=QoSDurabilityPolicy.TRANSIENT_LOCAL)
+        self.ref_pub = self.create_publisher(PointCloud2, '/map_reference', latched)
+        self.pub = self.create_publisher(PointCloud2, '/map_pointcloud', latched)
+        self.scan_pub = self.create_publisher(PointCloud2, '/scan_transformed', qos_profile_sensor_data)
+
         self.odom_sub = self.create_subscription(
-            Odometry,
-            '/odom',
-            self.odom_callback,
-            10
-        )
-
-        qos = QoSProfile(
-            depth=1,
-            reliability=QoSReliabilityPolicy.RELIABLE,
-            durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
-        )
-        
+            Odometry, gp('odom_topic').value, self.odom_callback, 50)
         self.init_pose = self.create_subscription(
-            PoseWithCovarianceStamped,
-            '/initialpose',
-            self.init_pose_callback,
-            10
-        )
-        
-        self.point_sub = self.create_subscription(
-            TransformStamped,
-            '/icp/point',
-            self.icp_point_callback,
-            10
-        )
-
-        self.pub = self.create_publisher(
-            PointCloud2, 
-            '/map_pointcloud', 
-            qos
-        )
-        
+            PoseWithCovarianceStamped, '/initialpose', self.init_pose_callback, 10)
+        self.pose_sub = self.create_subscription(
+            PoseWithCovarianceStamped, gp('pose_topic').value, self.pose_callback, 10)
         self.scan_sub = self.create_subscription(
-            LaserScan,
-            '/scan_filtered',
-            self.scan_callback,
-            qos_profile_sensor_data
-        )
-        
-        self.map_pub = self.create_publisher(
-            LaserScan,
-            '/scan_transformed',
-            qos_profile_sensor_data
-        )
+            LaserScan, gp('scan_topic').value, self.scan_callback, qos_profile_sensor_data)
 
-        self.publish_map()
-        self.get_logger().info('Map published once (latched via TRANSIENT_LOCAL QoS)')
+        self.tf_broadcaster = None
+        if self.publish_tf:
+            import tf2_ros
+            self.tf_broadcaster = tf2_ros.TransformBroadcaster(self)
+            self.tf_timer = self.create_timer(0.1, self.broadcast_tf)
 
-    def load_csv(self, path, has_header):
-        points = []
-        with open(path, 'r') as f:
-            reader = csv.reader(f)
-            rows = list(reader)
-        if has_header:
-            rows = rows[1:]
-        for row in rows:
-        
-            if not row:
-                continue
-                
-            x = float(row[0])
-            y = float(row[1])
-            
-            points.append((x, y, 0.0))   # z padded to 0, same as ICP's publish_map
-        
-        return points
-    
-    def odom_callback(self, msg):
-        self.odom_x = msg.pose.pose.position.x
-        self.odom_y = msg.pose.pose.position.y
-        
-        _, _, self.odom_yaw = euler_from_quaternion([
-            msg.pose.pose.orientation.x,
-            msg.pose.pose.orientation.y,
-            msg.pose.pose.orientation.z,
-            msg.pose.pose.orientation.w
-        ])
-        self.odom_received = True
-    
-    def init_pose_callback(self, msg):
-            
-        self.init_x = msg.pose.pose.position.x
-        self.init_y = msg.pose.pose.position.y
-        _, _, self.init_yaw = euler_from_quaternion([ msg.pose.pose.orientation.x, msg.pose.pose.orientation.y, msg.pose.pose.orientation.z, msg.pose.pose.orientation.w ])
-        
-        self.init_received = True
-        
-        self.get_logger().info(
-            f'Initial pose received: '
-            f'x={self.init_x:.3f}, '
-            f'y={self.init_y:.3f}, '
-            f'yaw={self.init_yaw:.3f}'
-        )
-        
-        R = np.array([
-                    [np.cos(self.init_yaw), -np.sin(self.init_yaw)],
-                    [np.sin(self.init_yaw),  np.cos(self.init_yaw)]
-                ])
-        t = np.array([
-            self.init_x, self.init_y
-        ])
-        
-        # Transform ORIGINAL map
-        transformed_points = []
-        
-        for x, y, z in self.original_points:
-            p = np.array([x, y])
-            p_transformed = R.T @ (p - t)
-            
-            transformed_points.append((p_transformed[0], p_transformed[1], 0.0))
-        
-        self.points = transformed_points
-        self.publish_map()
-        
-        self.get_logger().info(
-            'Map transformed according to initial pose and republished'
-        )
-        self.map_transformed = True
-    
-    def icp_point_callback(self, msg):
-    
-        if self.init_received and self.map_transformed:
-            self.point_x = msg.transform.translation.x
-            self.point_y = msg.transform.translation.y
-            self.point_yaw = 2.0 * math.atan2(msg.transform.rotation.z, msg.transform.rotation.w)
-            
-            self.icp_received = True
-            
-            R = np.array([
-                [np.cos(self.point_yaw), -np.sin(self.point_yaw)],
-                [np.sin(self.point_yaw),  np.cos(self.point_yaw)]
-            ])
-            
-            t = np.array([self.point_x, self.point_y])
-            
-            R_odom = np.array([
-                [np.cos(self.odom_yaw), -np.sin(self.odom_yaw)],
-                [np.sin(self.odom_yaw),  np.cos(self.odom_yaw)]
-            ])
-            
-            t_odom = np.array([
-                self.odom_x,
-                self.odom_y
-            ])
-            
-            # Compose transforms
-            R_world = R_odom @ R.T
-            # R_world = R_odom @ R
-            # t_world = R_odom @ t + t_odom
-            t_world = t_odom - R_odom @ t
-    
-            self.get_logger().info(
-                f'Map pose received: '
-                f'x={self.point_x:.3f}, '
-                f'y={self.point_y:.3f}, '
-                f'yaw={self.point_yaw:.3f}'
-            )
-            
-            if self.update_mode != 'map':
-                return
-            
-            # Transform ORIGINAL map
-            transformed_points = []
-            
-            for x, y, z in self.original_points:
-                p = np.array([x, y])
-                # p_transformed = R.T @ (p - t)
-                # p_transformed = R_world.T @ (p - t_world)
-                p_transformed = R_world @ p + t_world
-                
-                transformed_points.append((p_transformed[0], p_transformed[1], 0.0))
-            
-            self.points = transformed_points
-            self.publish_map()
-            
-            self.get_logger().info(
-                'Map transformed according to map pose and republished'
-            )
-    
-    def scan_callback(self, msg):
-    
-        if self.update_mode != 'scan':
-            return
-        
-        if not self.init_received:
-            return
-        
-        if not self.icp_received:
-            return
-            
-        # Get ranges and corresponding angles
-        ranges = np.asarray(msg.ranges, dtype=np.float64)
-        
-        angles = msg.angle_min + np.arange(len(ranges)) * msg.angle_increment
-        
-        # Remove invalid measurements
-        valid = (
-            np.isfinite(ranges)
-            & (ranges >= msg.range_min)
-            & (ranges <= msg.range_max)
-        )
-        
-        ranges = ranges[valid]
-        angles = angles[valid]
-        
-        if len(ranges) == 0:
-            return
-        
-        # Convert polar to cartesian
-        x_scan = ranges * np.cos(angles)
-        y_scan = ranges * np.sin(angles)
-        scan_points = np.column_stack((x_scan, y_scan))
-        
-        # Transform scan using ICP
-        R = np.array([
-            [np.cos(self.point_yaw), -np.sin(self.point_yaw)],
-            [np.sin(self.point_yaw),  np.cos(self.point_yaw)]
-        ])
-        
-        t = np.array([
-            self.point_x,
-            self.point_y
-        ])
-        
-        transformed_points = (R @ scan_points.T).T + t
-        
-        x_map = transformed_points[:,0]
-        y_map = transformed_points[:,1]
-        
-        # Convert cartesian to polar
-        transformed_ranges = np.sqrt(x_map**2 + y_map**2)
-        transformed_angles = np.arctan2(y_map, x_map)
-        
-        # sort the angle so index order matches
-        order = np.argsort(transformed_angles)
-        transformed_ranges = transformed_ranges[order]
-        transformed_angles = transformed_angles[order]
-        
-        # Create LaserScan message
-        transformed_msg = LaserScan()
-        
-        transformed_msg.header.stamp = msg.header.stamp
-        transformed_msg.header.frame_id = self.frame_id
-        
-        if len(transformed_angles) > 1:
-            transformed_msg.angle_increment = float(
-                np.mean(np.diff(transformed_angles))
-            )
+        if self.require_initial_pose:
+            self.get_logger().info('Waiting for /initialpose (RViz "2D Pose Estimate") before publishing the map.')
         else:
-            transformed_msg.angle_increment = 0.0
-        
-        transformed_msg.time_increment = msg.time_increment
-        transformed_msg.scan_time = msg.scan_time
-        
-        transformed_msg.range_min = msg.range_min
-        transformed_msg.range_max = msg.range_max
-        
-        transformed_msg.ranges = transformed_ranges.tolist()
-        
-        # Publish
-        self.map_pub.publish(transformed_msg)
-        
+            # no initial pose yet: assume the robot starts where the map was recorded from
+            self.anchored = True
+            self.publish_reference()
+            self.publish_display(force=True)
+            self.get_logger().info('Map published (latched). Send /initialpose to re-anchor it.')
 
-    def publish_map(self):
+    # ------------------------------------------------------------------
+    def odom_callback(self, msg):
+        self.odom_buf.add(stamp_to_sec(msg.header.stamp),
+                          msg.pose.pose.position.x, msg.pose.pose.position.y,
+                          yaw_from_quaternion(msg.pose.pose.orientation))
+
+    def init_pose_callback(self, msg):
+        init = (msg.pose.pose.position.x, msg.pose.pose.position.y,
+                yaw_from_quaternion(msg.pose.pose.orientation))
+        self.init_received = True
+        self.get_logger().info(
+            f'Initial pose received: x={init[0]:.3f}, y={init[1]:.3f}, yaw={init[2]:.3f}')
+
+        # Eq. 4.1 moves the map into the robot frame:  p = R_i^T (p - t_i) = T_init^-1 p.
+        # Two things the original node did not account for:
+        #  * the robot is not necessarily at the odometry origin when the estimate is given, so
+        #    the robot frame is carried on into the odometry frame:  T_odom * T_init^-1
+        #  * the estimate is clicked on the map as it is displayed NOW (already anchored and
+        #    drift corrected), not on the raw CSV, so the transform is applied on top of the
+        #    current one instead of on the CSV points
+        latest = self.odom_buf.latest()
+        odom_now = latest[1] if latest is not None else (0.0, 0.0, 0.0)
+        if latest is None:
+            self.get_logger().warn('No odometry received yet: assuming the robot is at the odom origin.')
+        shown = self.anchor                               # T_map<-csv (pose given in "map")
+        if msg.header.frame_id.lstrip('/') != self.map_frame:
+            shown = se2_compose(self.correction, self.anchor)   # T_odom<-csv (pose given in "odom")
+        self.anchor = se2_compose(se2_compose(odom_now, se2_inverse(init)), shown)
+        self.ref_points = se2_apply(self.anchor, self.csv_points)
+        self.correction = (0.0, 0.0, 0.0)
+        self.published_correction = None
+        self.n_updates = 0
+        self.anchored = True
+
+        self.publish_reference()
+        self.publish_display(force=True)
+        self.get_logger().info('Map transformed according to initial pose and republished')
+
+    # ------------------------------------------------------------------
+    def pose_callback(self, msg):
+        """Recursive map update from a map-frame pose (ICP by default)."""
+        if not self.anchored:
+            return
+        stamp = stamp_to_sec(msg.header.stamp)
+        pose = (msg.pose.pose.position.x, msg.pose.pose.position.y,
+                yaw_from_quaternion(msg.pose.pose.orientation))
+        if not all(math.isfinite(v) for v in pose):
+            return
+
+        # odometry at the stamp of the scan the pose was computed from - NOT "the latest odom"
+        odom = self.odom_buf.lookup(stamp)
+        if odom is None:
+            self.get_logger().warn(
+                'No odometry at the stamp of the map-frame pose; skipping map update.',
+                throttle_duration_sec=5.0)
+            return
+
+        # C_k = T_odom(k) * T_icp(k)^-1
+        measured = se2_compose(odom, se2_inverse(pose))
+
+        # ICP increment of this step, (R, t) of  p+ = R^T (p- - t)   [report 4.1.1]
+        inc = se2_compose(self.correction, se2_inverse(measured))
+
+        # low-pass the correction: odometry drift changes slowly, ICP noise does not
+        a = 1.0 if self.n_updates == 0 else self.smoothing
+        self.correction = (
+            self.correction[0] + a * (measured[0] - self.correction[0]),
+            self.correction[1] + a * (measured[1] - self.correction[1]),
+            float(wrap_angle(self.correction[2] + a * wrap_angle(measured[2] - self.correction[2]))),
+        )
+        self.n_updates += 1
+        self.get_logger().debug(
+            f'ICP increment: t=({inc[0]:.4f}, {inc[1]:.4f}) yaw={inc[2]:.4f} -> '
+            f'map->odom correction ({self.correction[0]:.3f}, {self.correction[1]:.3f}, '
+            f'{self.correction[2]:.3f})')
+
+        if self.update_mode == 'map':
+            self.publish_display()
+        else:
+            self.publish_transformed_scan(stamp, pose)
+
+    def scan_callback(self, msg):
+        if self.update_mode == 'scan':
+            self.scans.append(msg)
+
+    # ------------------------------------------------------------------
+    def publish_transformed_scan(self, stamp, pose):
+        """update_mode 'scan': p_map = t + R p_scan (eq. 4.2) for the scan the pose belongs to."""
+        best = None
+        for scan in self.scans:
+            d = abs(stamp_to_sec(scan.header.stamp) - stamp)
+            if best is None or d < best[0]:
+                best = (d, scan)
+        if best is None or best[0] > 0.06:
+            return
+        pts = scan_to_points(best[1], self.lidar_offset_x)      # base frame
+        pts = se2_apply(pose, pts)                              # map frame
+        header = Header()
+        header.stamp = best[1].header.stamp
+        header.frame_id = self.map_frame
+        xyz = np.column_stack([pts, np.zeros(len(pts))]).astype(np.float32)
+        self.scan_pub.publish(point_cloud2.create_cloud_xyz32(header, xyz))
+
+    def _cloud(self, pts, frame):
         header = Header()
         header.stamp = self.get_clock().now().to_msg()
-        header.frame_id = self.frame_id
+        header.frame_id = frame
+        xyz = np.column_stack([pts, np.zeros(len(pts))]).astype(np.float32)
+        return point_cloud2.create_cloud_xyz32(header, xyz)
 
-        cloud_msg = point_cloud2.create_cloud_xyz32(header, self.points)
-        
-        self.pub.publish(cloud_msg)
+    def publish_reference(self):
+        self.ref_pub.publish(self._cloud(self.ref_points, self.map_frame))
+
+    def publish_display(self, force=False):
+        """Publish the map moved onto the scan (frame 'odom'); rate and change limited."""
+        if self.update_mode == 'scan':
+            # the map stays put; show it in its own frame
+            if force:
+                self.pub.publish(self._cloud(self.ref_points, self.map_frame))
+            return
+        now = self.get_clock().now().nanoseconds * 1e-9
+        if not force:
+            if now - self.last_display_time < self.min_update_period:
+                return
+            if self.published_correction is not None:
+                d = se2_between(self.published_correction, self.correction)
+                if math.hypot(d[0], d[1]) < self.min_update_trans and abs(d[2]) < self.min_update_rot:
+                    return
+        self.pub.publish(self._cloud(se2_apply(self.correction, self.ref_points), self.frame_id))
+        self.published_correction = self.correction
+        self.last_display_time = now
+
+    def publish_map(self):
+        """Kept for backwards compatibility with the original node."""
+        self.publish_display(force=True)
+
+    def broadcast_tf(self):
+        """map -> odom, stamped with the robot's own clock (latest odometry stamp)."""
+        if self.tf_broadcaster is None or not self.anchored:
+            return
+        latest = self.odom_buf.latest()
+        if latest is None:
+            return
+        inv = se2_inverse(self.correction)              # T_map<-odom
+        tf_msg = TransformStamped()
+        sec = int(latest[0])
+        tf_msg.header.stamp.sec = sec
+        tf_msg.header.stamp.nanosec = int((latest[0] - sec) * 1e9)
+        tf_msg.header.frame_id = self.map_frame
+        tf_msg.child_frame_id = self.frame_id
+        tf_msg.transform.translation.x = float(inv[0])
+        tf_msg.transform.translation.y = float(inv[1])
+        tf_msg.transform.translation.z = 0.0
+        tf_msg.transform.rotation.z = math.sin(inv[2] / 2.0)
+        tf_msg.transform.rotation.w = math.cos(inv[2] / 2.0)
+        self.tf_broadcaster.sendTransform(tf_msg)
+
 
 def main(args=None):
     rclpy.init(args=args)
     node = MapLoaderNode()
-    rclpy.spin(node)
-    node.destroy_node()
-    rclpy.shutdown()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    except Exception:
+        # while the context is being shut down rcl may raise RCLError from the wait set
+        if rclpy.ok():
+            raise
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

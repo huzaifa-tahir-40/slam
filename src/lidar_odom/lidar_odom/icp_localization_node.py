@@ -1,181 +1,41 @@
-import numpy as np
-from scipy.spatial import cKDTree
+"""
+ICP localisation: registers every (filtered) LiDAR scan against the reference
+map and publishes the robot pose in the map frame (report section 4.1.3).
+
+Topics
+------
+  in   /scan_filtered   sensor_msgs/LaserScan
+  in   /odom            nav_msgs/Odometry             (motion between scans -> initial guess)
+  in   /map_reference   sensor_msgs/PointCloud2       (static map from map_loader, latched)
+  in   /ekf_pred        PoseWithCovarianceStamped     (optional initial guess)
+  out  /icp/pose        PoseWithCovarianceStamped     (stamp = stamp of the scan)
+  out  /icp/point       TransformStamped              (R, t with  p_map = R p_scan + t,  eq. 4.2)
+
+Frames
+------
+The map published by map_loader is expressed in the frame "map", which by
+construction coincides with the odometry frame at the moment the map was
+(re)anchored by /initialpose.  Whenever a new reference map arrives the pose is
+therefore re-initialised from the current odometry pose.
+"""
 import math
 
-import rclpy
-from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+import numpy as np
 
-from sensor_msgs.msg import LaserScan
+import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data, QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy
+
+from sensor_msgs.msg import LaserScan, PointCloud2
+from sensor_msgs_py import point_cloud2
 from nav_msgs.msg import Odometry
 from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
-import tf2_ros
-from tf_transformations import quaternion_from_euler, euler_from_quaternion
-from geometry_msgs.msg import TransformStamped
-from sensor_msgs.msg import PointCloud2
-from sensor_msgs_py import point_cloud2
 
-# --------------------------------------------------------------------------
-# Geometry helpers
-# --------------------------------------------------------------------------
+from lidar_odom.icp import icp_2d, build_tree
+from lidar_odom.se2 import (PoseBuffer, scan_to_points, se2_between, se2_compose, stamp_to_sec,
+                            sweep_twist, wrap_angle, yaw_from_quaternion, quaternion_from_yaw)
 
-def rot2d(theta: float) -> np.ndarray:
-    c, s = np.cos(theta), np.sin(theta)
-    return np.array([[c, -s], [s, c]])
-
-def wrap_angle(angle: float) -> float:
-    return (angle + np.pi) % (2.0 * np.pi) - np.pi
-
-def se2_inverse(x, y, theta):
-    R = rot2d(theta).T
-    t = -R @ np.array([x, y])
-    return t[0], t[1], -theta
-
-
-def se2_compose(x1, y1, th1, x2, y2, th2):
-    """T1 * T2 (apply T2 first, then T1)."""
-    R1 = rot2d(th1)
-    t = R1 @ np.array([x2, y2]) + np.array([x1, y1])
-    return t[0], t[1], wrap_angle(th1 + th2)
-
-
-def laserscan_to_points(scan: LaserScan, downsample_step: int = 1) -> np.ndarray:
-    ranges = np.asarray(scan.ranges, dtype=np.float64)
-    angles = scan.angle_min + np.arange(len(ranges)) * scan.angle_increment
-
-    valid = np.isfinite(ranges) & (ranges > scan.range_min) & (ranges < scan.range_max)
-    ranges = ranges[valid]
-    angles = angles[valid]
-
-    if downsample_step > 1:
-        ranges = ranges[::downsample_step]
-        angles = angles[::downsample_step]
-
-    xs = ranges * np.cos(angles)
-    ys = ranges * np.sin(angles)
-    return np.stack([xs, ys], axis=1)
-
-
-def huber_weights(residuals: np.ndarray, delta: float) -> np.ndarray:
-    w = np.ones_like(residuals)
-    outlier = residuals > delta
-    w[outlier] = delta / residuals[outlier]
-    return w
-
-
-# --------------------------------------------------------------------------
-# Core 2D point-to-point ICP with Gauss-Newton covariance approximation
-# --------------------------------------------------------------------------
-
-def icp_2d(src: np.ndarray, dst: np.ndarray, init_xytheta=(0.0, 0.0, 0.0),
-           max_iterations=40, tolerance=1e-6, max_corr_dist=0.5,
-           robust_delta=0.15, min_inliers=15):
-    """
-    Align `src` onto `dst` in the least-squares sense using point-to-point
-    ICP with SVD-based rigid alignment per iteration and Huber weighting
-    for outlier rejection.
-
-    Returns
-    -------
-    x, y, theta : estimated SE(2) transform mapping src -> dst frame
-    cov         : 3x3 approximate covariance of (x, y, theta)
-    fitness     : inlier fraction at convergence
-    n_inliers   : inlier count at convergence
-    converged   : bool
-    """
-    R = rot2d(init_xytheta[2])
-    t = np.array([init_xytheta[0], init_xytheta[1]])
-
-    if len(src) < min_inliers or len(dst) < min_inliers:
-        return init_xytheta[0], init_xytheta[1], init_xytheta[2], np.eye(3) * 1e3, 0.0, 0, False
-
-    tree = cKDTree(dst)
-    prev_rmse = np.inf
-    converged = False
-    n_inliers = 0
-    rmse = np.inf
-
-    for _ in range(max_iterations):
-        transformed = src @ R.T + t
-        dists, idx = tree.query(transformed, k=1)
-        mask = dists < max_corr_dist
-        n_inliers = int(mask.sum())
-        if n_inliers < min_inliers:
-            break
-
-        p = transformed[mask]
-        q = dst[idx[mask]]
-        d = dists[mask]
-        w = huber_weights(d, robust_delta)
-
-        W = w.sum()
-        p_mean = (p * w[:, None]).sum(axis=0) / W
-        q_mean = (q * w[:, None]).sum(axis=0) / W
-        P = p - p_mean
-        Q = q - q_mean
-
-        S = (P * w[:, None]).T @ Q
-        U, _, Vt = np.linalg.svd(S)
-        dR = Vt.T @ U.T
-        if np.linalg.det(dR) < 0:
-            Vt[-1, :] *= -1
-            dR = Vt.T @ U.T
-        dt = q_mean - dR @ p_mean
-
-        # compose incremental transform into the running estimate
-        R = dR @ R
-        t = dR @ t + dt
-
-        rmse = float(np.sqrt(np.mean(np.sum((p - q) ** 2, axis=1))))
-        if abs(prev_rmse - rmse) < tolerance:
-            converged = True
-            break
-        prev_rmse = rmse
-
-    theta = float(np.arctan2(R[1, 0], R[0, 0]))
-    x, y = float(t[0]), float(t[1])
-
-    # --- Gauss-Newton information matrix at the converged solution ---
-    transformed = src @ R.T + t
-    dists, idx = tree.query(transformed, k=1)
-    mask = dists < max_corr_dist
-    n_inliers = int(mask.sum())
-
-    if n_inliers >= min_inliers:
-        p_src = src[mask]
-        q = dst[idx[mask]]
-        c, s = np.cos(theta), np.sin(theta)
-
-        # Jacobian of residual r_i = R*p_i + t - q_i wrt [x, y, theta]:
-        #   d r_i / d x     = [1, 0]
-        #   d r_i / d y     = [0, 1]
-        #   d r_i / d theta = [-s*px - c*py, c*px - s*py]
-        px, py = p_src[:, 0], p_src[:, 1]
-        Jx = np.tile(np.array([1.0, 0.0]), (n_inliers, 1))
-        Jy = np.tile(np.array([0.0, 1.0]), (n_inliers, 1))
-        Jth = np.stack([-s * px - c * py, c * px - s * py], axis=1)
-
-        H = np.zeros((3, 3))
-        for i in range(n_inliers):
-            J = np.stack([Jx[i], Jy[i], Jth[i]], axis=1)  # 2x3
-            H += J.T @ J
-
-        residual_var = max(rmse ** 2, 1e-6)
-        try:
-            cov = residual_var * np.linalg.inv(H + 1e-6 * np.eye(3))
-        except np.linalg.LinAlgError:
-            cov = np.eye(3) * 1e3
-        fitness = n_inliers / max(len(src), 1)
-    else:
-        cov = np.eye(3) * 1e3
-        fitness = 0.0
-
-    return x, y, theta, cov, fitness, n_inliers, converged, R, t
-
-
-# --------------------------------------------------------------------------
-# ROS2 node
-# --------------------------------------------------------------------------
 
 class ICPLocalizationNode(Node):
     def __init__(self):
@@ -184,282 +44,247 @@ class ICPLocalizationNode(Node):
         # ---- parameters ----
         self.declare_parameter('scan_topic', '/scan_filtered')
         self.declare_parameter('odom_topic', '/odom')
+        self.declare_parameter('map_topic', '/map_reference')
         self.declare_parameter('pose_topic', '/icp/pose')
-        self.declare_parameter('initial_pose_topic', '/initialpose')
         self.declare_parameter('corres_point_topic', '/icp/point')
-        self.declare_parameter('require_initial_pose', True)   # wait for RViz "2D Pose Estimate" before starting
-        self.declare_parameter('frame_id', 'odom')
-        self.declare_parameter('child_frame_id', 'base_link')
-        # self.declare_parameter('use_odom_initial_guess', True)
+        self.declare_parameter('ekf_topic', '/ekf_pred')
+        self.declare_parameter('frame_id', 'map')
+        self.declare_parameter('child_frame_id', 'base_footprint')
         self.declare_parameter('use_ekf_guess', True)
         self.declare_parameter('downsample_step', 1)
-        self.declare_parameter('max_iterations', 40)
-        self.declare_parameter('tolerance', 1e-6)
-        self.declare_parameter('max_correspondence_distance', 0.1)
-        self.declare_parameter('robust_delta', 0.2)
-        self.declare_parameter('min_inliers', 9)
-        self.declare_parameter('min_fitness', 0.65)
-        self.declare_parameter('keyframe_trans_thresh', 0.20)   # meters
-        self.declare_parameter('keyframe_rot_thresh', 0.17)     # radians (~10 deg)
-        self.declare_parameter('cov_inflation', 1.0)
-        self.declare_parameter('cov_floor_xy', 1e-3)
-        self.declare_parameter('cov_floor_theta', 1e-5)
+        self.declare_parameter('max_iterations', 30)
+        self.declare_parameter('tolerance', 1e-5)
+        self.declare_parameter('max_correspondence_distance', 0.10)     # final gate [m]
+        self.declare_parameter('coarse_correspondence_distance', 0.40)  # first gate [m]
+        self.declare_parameter('robust_delta', 0.05)
+        self.declare_parameter('min_inliers', 30)
+        self.declare_parameter('min_fitness', 0.50)
+        self.declare_parameter('max_jump_trans', 0.50)    # reject a result this far from the guess [m]
+        self.declare_parameter('max_jump_rot', 0.60)      # ... or this far in heading [rad]
+        self.declare_parameter('cov_inflation', 25.0)
+        # Published covariance = cov_inflation * (Gauss-Newton covariance) + floor.  On the
+        # recorded lab run the scan-to-scan scatter of the ICP pose is 6 mm / 4 mrad (1 sigma);
+        # these values make the reported sigma about 9 mm / 4 mrad.
+        self.declare_parameter('cov_floor_xy', 2.5e-5)    # (5 mm)^2
+        self.declare_parameter('cov_floor_theta', 1.0e-5)   # (3.2 mrad)^2
+        self.declare_parameter('lidar_offset_x', -0.032)  # base -> LiDAR, TurtleBot3 Burger
+        self.declare_parameter('deskew', False)           # see se2.scan_to_points
+        self.declare_parameter('min_range', 0.12)
+        self.declare_parameter('max_range', 8.0)
         self.declare_parameter('publish_tf', False)
-        
+
         gp = self.get_parameter
         self.scan_topic = gp('scan_topic').value
         self.odom_topic = gp('odom_topic').value
+        self.map_topic = gp('map_topic').value
         self.pose_topic = gp('pose_topic').value
-        self.initial_pose_topic = gp('initial_pose_topic').value
-        self.require_initial_pose = bool(gp('require_initial_pose').value)
+        self.corres_point_topic = gp('corres_point_topic').value
+        self.ekf_topic = gp('ekf_topic').value
         self.frame_id = gp('frame_id').value
         self.child_frame_id = gp('child_frame_id').value
-        # self.use_odom_guess = gp('use_odom_initial_guess').value
         self.use_ekf_guess = bool(gp('use_ekf_guess').value)
-        self.downsample_step = int(gp('downsample_step').value)
+        self.downsample_step = max(1, int(gp('downsample_step').value))
         self.max_iterations = int(gp('max_iterations').value)
         self.tolerance = float(gp('tolerance').value)
         self.max_corr_dist = float(gp('max_correspondence_distance').value)
+        self.coarse_corr_dist = float(gp('coarse_correspondence_distance').value)
         self.robust_delta = float(gp('robust_delta').value)
         self.min_inliers = int(gp('min_inliers').value)
         self.min_fitness = float(gp('min_fitness').value)
-        self.kf_trans_thresh = float(gp('keyframe_trans_thresh').value)
-        self.kf_rot_thresh = float(gp('keyframe_rot_thresh').value)
+        self.max_jump_trans = float(gp('max_jump_trans').value)
+        self.max_jump_rot = float(gp('max_jump_rot').value)
         self.cov_inflation = float(gp('cov_inflation').value)
         self.cov_floor_xy = float(gp('cov_floor_xy').value)
         self.cov_floor_theta = float(gp('cov_floor_theta').value)
+        self.lidar_offset_x = float(gp('lidar_offset_x').value)
+        self.deskew = bool(gp('deskew').value)
+        self.min_range = float(gp('min_range').value)
+        self.max_range = float(gp('max_range').value)
         self.publish_tf = bool(gp('publish_tf').value)
-        self.corres_point_topic = gp('corres_point_topic').value
 
         # ---- state ----
-        self.ref_points = None            # reference scan point cloud (lidar frame @ ref pose)
-        self.ref_pose = None              # global (x, y, theta) at which ref_points was captured
-        self.global_pose = (0.0, 0.0, 0.0)
-        self.R = None
+        self.ref_points = None          # map points, map frame
+        self.ref_tree = None            # KD-tree of the map (built once per map)
+        self.pose = None                # last accepted pose (x, y, theta) in the map frame
+        self.pose_odom = None           # odometry pose at the stamp of that scan
+        self.odom_buf = PoseBuffer(max_age=5.0)
+        self.odom_twist = (0.0, 0.0)
+        self.ekf_pose = None            # (stamp, (x, y, theta))
+        self.bad_count = 0
+        self.R = None                   # last scan -> map rotation / translation (for /icp/point)
         self.t = None
-        self.map_received = False
-
-        self.last_ekf_pose = None        # (x, y, theta) from /ekf_pred, for delta-guess computation
-        self.ref_ekf_pose = None         # /ekf_pred pose at the time the reference scan was taken
-
-        self.pending_init_pose = None     # (x, y, theta) set by /initialpose, consumed on next scan
 
         # ---- pub/sub ----
+        # The map is published once with TRANSIENT_LOCAL durability.  A default (volatile)
+        # subscription never receives a latched message that was published before it
+        # connected, so the node could sit there forever without a map.
+        map_qos = QoSProfile(depth=1, reliability=QoSReliabilityPolicy.RELIABLE,
+                             durability=QoSDurabilityPolicy.TRANSIENT_LOCAL)
+        self.map_sub = self.create_subscription(PointCloud2, self.map_topic, self.map_callback, map_qos)
         self.scan_sub = self.create_subscription(
             LaserScan, self.scan_topic, self.scan_callback, qos_profile_sensor_data)
-        self.initialpose_sub = self.create_subscription(
-            PoseWithCovarianceStamped, self.initial_pose_topic, self.initialpose_callback, 10)
-        self.map_sub = self.create_subscription(
-            PointCloud2,
-            '/map_pointcloud',
-            self.map_callback,
-            10
-        )
-        
+        self.odom_sub = self.create_subscription(Odometry, self.odom_topic, self.odom_callback, 50)
+        self.ekf_sub = self.create_subscription(
+            PoseWithCovarianceStamped, self.ekf_topic, self.ekf_callback, 10)
+
         self.pose_pub = self.create_publisher(PoseWithCovarianceStamped, self.pose_topic, 10)
         self.point_pub = self.create_publisher(TransformStamped, self.corres_point_topic, 10)
 
-        self.ekf_sub = self.create_subscription(
-            PoseWithCovarianceStamped,
-            '/ekf_pred',
-            self.ekf_callback,
-            10
-        )
-        
         if self.publish_tf:
+            import tf2_ros
             self.tf_broadcaster = tf2_ros.TransformBroadcaster(self)
 
         self.get_logger().info(
-            f'ICP localization node up. scan={self.scan_topic} odom={self.odom_topic} '
-            f'-> pose={self.pose_topic} (frame={self.frame_id}). '
-            f'{"Waiting for" if self.require_initial_pose else "Will default to origin if no"} '
-            f'/initialpose on {self.initial_pose_topic} before starting.')
+            f'ICP localization node up. scan={self.scan_topic} map={self.map_topic} '
+            f'-> pose={self.pose_topic} (frame={self.frame_id}). Waiting for the map.')
 
     # ------------------------------------------------------------------
+    def odom_callback(self, msg: Odometry):
+        self.odom_buf.add(stamp_to_sec(msg.header.stamp),
+                          msg.pose.pose.position.x, msg.pose.pose.position.y,
+                          yaw_from_quaternion(msg.pose.pose.orientation))
+        self.odom_twist = (msg.twist.twist.linear.x, msg.twist.twist.angular.z)
+
     def ekf_callback(self, msg: PoseWithCovarianceStamped):
-        q = msg.pose.pose.orientation
-        _, _, yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])
-        self.last_ekf_pose = (msg.pose.pose.position.x, msg.pose.pose.position.y, yaw)
+        self.ekf_pose = (stamp_to_sec(msg.header.stamp),
+                         (msg.pose.pose.position.x, msg.pose.pose.position.y,
+                          yaw_from_quaternion(msg.pose.pose.orientation)))
 
-    # ------------------------------------------------------------------
-    def initialpose_callback(self, msg: PoseWithCovarianceStamped):
-        if msg.header.frame_id and msg.header.frame_id != self.frame_id:
-            self.get_logger().warn(
-                f'/initialpose arrived in frame "{msg.header.frame_id}" but this node publishes '
-                f'in "{self.frame_id}" — set RViz\'s Fixed Frame to "{self.frame_id}" to avoid a mismatch.')
-
-        q = msg.pose.pose.orientation
-        _, _, yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])
-        x = msg.pose.pose.position.x
-        y = msg.pose.pose.position.y
-
-        self.pending_init_pose = (x, y, yaw)
-        self.get_logger().info(
-            f'Received /initialpose: x={x:.3f} y={y:.3f} theta={yaw:.3f} rad — '
-            f'(re)anchoring ICP to this pose on the next scan.')
-    
     def map_callback(self, msg: PointCloud2):
-        pts = point_cloud2.read_points_numpy(msg, field_names=("x","y"),skip_nans=True)
-        self.ref_points = np.asarray(pts, dtype=np.float64).reshape(-1,2)
-        self.map_received = True
-        self.get_logger().info(f'Map received: {len(self.ref_points)} points loaded as ICP reference')
-    
+        pts = point_cloud2.read_points_numpy(msg, field_names=('x', 'y'), skip_nans=True)
+        pts = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+        if len(pts) < self.min_inliers:
+            self.get_logger().error(f'Reference map has only {len(pts)} points - ignored.')
+            return
+        self.ref_points = pts
+        self.ref_tree = build_tree(pts)
+        # a new reference map means the map frame was (re)anchored: start again from odometry
+        self.pose = None
+        self.pose_odom = None
+        self.ekf_pose = None
+        self.bad_count = 0
+        self.get_logger().info(f'Map received: {len(pts)} points loaded as ICP reference.')
+
     # ------------------------------------------------------------------
-    def scan_callback(self, msg: LaserScan):
-        if not self.map_received:
-            return
-
-        points = laserscan_to_points(msg, self.downsample_step)
-        if len(points) < self.min_inliers:
-            self.get_logger().warn('Too few valid scan points, skipping.', throttle_duration_sec=5.0)
-            return
-
-        if self.pending_init_pose is not None:
-            self.global_pose = self.pending_init_pose
-            self.pending_init_pose = None
-        elif self.global_pose is None:
-            if self.require_initial_pose:
-                self.get_logger().warn(
-                    'Waiting for /initialpose...', throttle_duration_sec=5.0)
-                return
-            else:
-                self.global_pose = (0.0, 0.0, 0.0)
-
-        # init guess = current best global pose estimate (absolute, not relative)
-        init_guess = self.global_pose
-        if self.use_ekf_guess and self.last_ekf_pose is not None:
-            init_guess = self.last_ekf_pose
-
-        dx, dy, dth, cov, fitness, n_inliers, converged, self.R, self.t = icp_2d(
-            points, self.ref_points,
-            init_xytheta=init_guess,
+    def _run_icp(self, points, guess):
+        return icp_2d(
+            points, self.ref_tree, self.ref_points,
+            init_xytheta=guess,
             max_iterations=self.max_iterations,
             tolerance=self.tolerance,
             max_corr_dist=self.max_corr_dist,
+            coarse_corr_dist=self.coarse_corr_dist,
             robust_delta=self.robust_delta,
             min_inliers=self.min_inliers,
         )
 
-        if not converged or fitness < self.min_fitness:
-            self.get_logger().warn(
-                f'ICP did not converge well (fitness={fitness:.2f}, inliers={n_inliers}); '
-                f'publishing with inflated covariance.', throttle_duration_sec=2.0)
-            cov = cov * 10.0
+    def _good(self, res, guess):
+        if res.fitness < self.min_fitness or res.n_inliers < self.min_inliers:
+            return False
+        if not np.isfinite(res.rmse):
+            return False
+        jump = math.hypot(res.x - guess[0], res.y - guess[1])
+        rot = abs(float(wrap_angle(res.theta - guess[2])))
+        return jump <= self.max_jump_trans and rot <= self.max_jump_rot
 
-        # ICP output is already the absolute global pose (dst = static map)
-        self.global_pose = (dx, dy, dth)
-
-        cov = cov * self.cov_inflation
-        cov[0, 0] = max(cov[0, 0], self.cov_floor_xy)
-        cov[1, 1] = max(cov[1, 1], self.cov_floor_xy)
-        cov[2, 2] = max(cov[2, 2], self.cov_floor_theta)
-
-        self.get_logger().debug(
-            f'ICP fitness={fitness:.2f} inliers={n_inliers} converged={converged}')
-        self._publish_pose(msg.header.stamp, self.global_pose, cov)
-        if self.publish_tf:
-            self._broadcast_tf(msg.header.stamp, self.global_pose)
-
-    '''
     def scan_callback(self, msg: LaserScan):
-        
-        if not self.map_received:
+        if self.ref_tree is None:
+            self.get_logger().warn('Waiting for the reference map...', throttle_duration_sec=5.0)
             return
-    
-        points = laserscan_to_points(msg, self.downsample_step)
+
+        stamp = stamp_to_sec(msg.header.stamp)
+        odom_now = self.odom_buf.lookup(stamp)
+        if odom_now is None and self.pose is None:
+            self.get_logger().warn('Waiting for odometry...', throttle_duration_sec=5.0)
+            return
+
+        twist = sweep_twist(self.odom_buf, msg, self.odom_twist) if self.deskew else None
+        points = scan_to_points(msg, self.lidar_offset_x, twist, self.min_range, self.max_range)
+        if self.downsample_step > 1:
+            points = points[::self.downsample_step]
         if len(points) < self.min_inliers:
             self.get_logger().warn('Too few valid scan points, skipping.', throttle_duration_sec=5.0)
             return
 
-        if self.ref_points is None or self.pending_init_pose is not None:
-            # (Re-)anchor: happens on the very first scan, and again any time a
-            # new /initialpose arrives (e.g. RViz "2D Pose Estimate" correction).
-            if self.pending_init_pose is not None:
-                origin = self.pending_init_pose
-                self.pending_init_pose = None
-            elif self.require_initial_pose:
-                self.get_logger().warn(
-                    'Waiting for /initialpose (set "2D Pose Estimate" in RViz) before starting ICP '
-                    'localization.', throttle_duration_sec=5.0)
-                return
-            else:
-                origin = (0.0, 0.0, 0.0)
-            
-            # ref_points comes from the map (map_callback), NOT overwritten here
-            # self.ref_points = points
-            self.ref_pose = origin
-            self.global_pose = origin
-            self.ref_ekf_pose = self.last_ekf_pose
-            self._publish_pose(msg.header.stamp, self.global_pose, np.eye(3) * self.cov_floor_xy)
+        # ---- initial guesses, all expressed in the map frame AT THE SCAN STAMP ----
+        guesses = []
+        if self.pose is None:
+            # freshly anchored map: map frame == odom frame at this instant
+            guesses.append(odom_now)
+        else:
+            # previous ICP pose moved by the odometry increment between the two scans
+            chain = self.pose
+            if odom_now is not None and self.pose_odom is not None:
+                chain = se2_compose(self.pose, se2_between(self.pose_odom, odom_now))
+            if self.use_ekf_guess and self.ekf_pose is not None and odom_now is not None:
+                t_e, p_e = self.ekf_pose
+                odom_e = self.odom_buf.lookup(t_e)
+                if odom_e is not None and abs(stamp - t_e) < 1.0:
+                    # the EKF pose belongs to another instant: carry it to the scan stamp
+                    guesses.append(se2_compose(p_e, se2_between(odom_e, odom_now)))
+            guesses.append(chain)
+
+        best, best_guess = None, None
+        for g in guesses:
+            res = self._run_icp(points, g)
+            if best is None or (res.fitness, -res.rmse) > (best.fitness, -best.rmse):
+                best, best_guess = res, g
+            if self._good(res, g):
+                break                       # first guess was fine, no need to try the other
+
+        if not self._good(best, best_guess):
+            self.bad_count += 1
+            self.get_logger().warn(
+                f'ICP rejected (fitness={best.fitness:.2f}, inliers={best.n_inliers}, '
+                f'converged={best.converged}); keeping the odometry-propagated pose.',
+                throttle_duration_sec=2.0)
+            # do NOT publish a pose that did not match the map: dead-reckon instead so the
+            # next scan still starts from a sensible guess
+            if self.pose is not None:
+                self.pose = guesses[-1]
+                self.pose_odom = odom_now if odom_now is not None else self.pose_odom
             return
 
-        # initial guess for ICP:
-        #     expressed in the reference (lidar) frame ---
-        init_guess = (0.0, 0.0, 0.0)
-        if self.use_ekf_guess and self.last_ekf_pose is not None and self.ref_ekf_pose is not None:
-            ex, ey, eth = se2_inverse(*self.ref_ekf_pose)
-            init_guess = se2_compose(ex, ey, eth, *self.last_ekf_pose)
+        self.bad_count = 0
+        self.pose = (best.x, best.y, best.theta)
+        self.pose_odom = odom_now
 
-        dx, dy, dth, cov, fitness, n_inliers, converged, self.R, self.t = icp_2d(
-            points, self.ref_points,
-            init_xytheta=init_guess,
-            max_iterations=self.max_iterations,
-            tolerance=self.tolerance,
-            max_corr_dist=self.max_corr_dist,
-            robust_delta=self.robust_delta,
-            min_inliers=self.min_inliers,
-        )
+        cov = best.cov * self.cov_inflation
+        if not best.converged:
+            cov = cov * 4.0                 # usable but the iteration limit was hit
+        cov = cov + np.diag([self.cov_floor_xy, self.cov_floor_xy, self.cov_floor_theta])
 
-        if not converged or fitness < self.min_fitness:
-            self.get_logger().warn(
-                f'ICP did not converge well (fitness={fitness:.2f}, inliers={n_inliers}); '
-                f'publishing with inflated covariance.', throttle_duration_sec=2.0)
-            cov = cov * 10.0
-
-        # global pose = ref_pose (+) delta   [delta maps current scan -> ref scan frame]
-        gx, gy, gth = se2_compose(*self.ref_pose, dx, dy, dth)
-        self.global_pose = (gx, gy, gth)
-
-        cov = cov * self.cov_inflation
-        cov[0, 0] = max(cov[0, 0], self.cov_floor_xy)
-        cov[1, 1] = max(cov[1, 1], self.cov_floor_xy)
-        cov[2, 2] = max(cov[2, 2], self.cov_floor_theta)
+        # scan -> map transform (eq. 4.2): compose the base pose with the LiDAR mounting offset
+        scan_pose = se2_compose(self.pose, (self.lidar_offset_x, 0.0, 0.0))
+        c, s = math.cos(scan_pose[2]), math.sin(scan_pose[2])
+        self.R = np.array([[c, -s], [s, c]])
+        self.t = np.array([scan_pose[0], scan_pose[1]])
 
         self.get_logger().debug(
-            f'ICP fitness={fitness:.2f} inliers={n_inliers} converged={converged}')
-        self._publish_pose(msg.header.stamp, self.global_pose, cov)
+            f'ICP fitness={best.fitness:.2f} inliers={best.n_inliers} rmse={best.rmse:.3f} '
+            f'iterations={best.iterations} converged={best.converged}')
+        self._publish_pose(msg.header.stamp, self.pose, cov, msg.header.frame_id)
         if self.publish_tf:
-            self._broadcast_tf(msg.header.stamp, self.global_pose)
-
-        # --- keyframe refresh: re-root the reference scan once we've
-        #     moved far enough, to keep correspondences well conditioned
-        #     and bound per-step drift growth ---
-        moved_trans = np.hypot(dx, dy)
-        moved_rot = abs((dth + np.pi) % (2 * np.pi) - np.pi)
-        if moved_trans > self.kf_trans_thresh or moved_rot > self.kf_rot_thresh:
-            self.ref_points = points
-            self.ref_pose = self.global_pose
-            self.ref_ekf_pose = self.last_ekf_pose
-    '''
+            self._broadcast_tf(msg.header.stamp, self.pose)
 
     # ------------------------------------------------------------------
-    def _publish_pose(self, stamp, xytheta, cov3x3):
+    def _publish_pose(self, stamp, xytheta, cov3x3, scan_frame):
         x, y, theta = xytheta
         msg = PoseWithCovarianceStamped()
         msg.header.stamp = stamp
         msg.header.frame_id = self.frame_id
 
-        msg.pose.pose.position.x = x
-        msg.pose.pose.position.y = y
+        msg.pose.pose.position.x = float(x)
+        msg.pose.pose.position.y = float(y)
         msg.pose.pose.position.z = 0.0
-        qx, qy, qz, qw = quaternion_from_euler(0.0, 0.0, theta)
+        qx, qy, qz, qw = quaternion_from_yaw(theta)
         msg.pose.pose.orientation.x = qx
         msg.pose.pose.orientation.y = qy
         msg.pose.pose.orientation.z = qz
         msg.pose.pose.orientation.w = qw
 
         # 6x6 row-major covariance: [x y z rot_x rot_y rot_z]
-        C = np.full((6, 6), 0.0)
+        C = np.zeros((6, 6))
         LARGE = 1e6  # convention for "not observed" dims in a 2D pose source
         C[2, 2] = LARGE   # z
         C[3, 3] = LARGE   # roll
@@ -471,28 +296,21 @@ class ICPLocalizationNode(Node):
         C[1, 5] = C[5, 1] = cov3x3[1, 2]
         C[5, 5] = cov3x3[2, 2]
         msg.pose.covariance = C.flatten().tolist()
-
         self.pose_pub.publish(msg)
-        
-        transform_msg = TransformStamped()
-        
-        if self.R is not None and self.t is not None:
-            transform_msg.header.stamp = stamp
-            transform_msg.header.frame_id = self.frame_id
-            transform_msg.child_frame_id = 'icp_delta'
-            
-            transform_msg.transform.translation.x = float(self.t[0])
-            transform_msg.transform.translation.y = float(self.t[1])
-            transform_msg.transform.translation.z = 0.0
-            
-            yaw = math.atan2(self.R[1,0],self.R[0,0])
-            yaw = wrap_angle(yaw)
-            transform_msg.transform.rotation.x = 0.0
-            transform_msg.transform.rotation.y = 0.0
-            transform_msg.transform.rotation.z = np.sin(yaw/2.0)
-            transform_msg.transform.rotation.w = np.cos(yaw/2.0)
-        
-        self.point_pub.publish(transform_msg)
+
+        tf_msg = TransformStamped()
+        tf_msg.header.stamp = stamp
+        tf_msg.header.frame_id = self.frame_id
+        tf_msg.child_frame_id = scan_frame if scan_frame else 'base_scan'
+        tf_msg.transform.translation.x = float(self.t[0])
+        tf_msg.transform.translation.y = float(self.t[1])
+        tf_msg.transform.translation.z = 0.0
+        yaw = math.atan2(self.R[1, 0], self.R[0, 0])
+        tf_msg.transform.rotation.x = 0.0
+        tf_msg.transform.rotation.y = 0.0
+        tf_msg.transform.rotation.z = math.sin(yaw / 2.0)
+        tf_msg.transform.rotation.w = math.cos(yaw / 2.0)
+        self.point_pub.publish(tf_msg)
 
     # ------------------------------------------------------------------
     def _broadcast_tf(self, stamp, xytheta):
@@ -501,10 +319,10 @@ class ICPLocalizationNode(Node):
         tf_msg.header.stamp = stamp
         tf_msg.header.frame_id = self.frame_id
         tf_msg.child_frame_id = self.child_frame_id
-        tf_msg.transform.translation.x = x
-        tf_msg.transform.translation.y = y
+        tf_msg.transform.translation.x = float(x)
+        tf_msg.transform.translation.y = float(y)
         tf_msg.transform.translation.z = 0.0
-        qx, qy, qz, qw = quaternion_from_euler(0.0, 0.0, theta)
+        qx, qy, qz, qw = quaternion_from_yaw(theta)
         tf_msg.transform.rotation.x = qx
         tf_msg.transform.rotation.y = qy
         tf_msg.transform.rotation.z = qz
@@ -517,13 +335,16 @@ def main(args=None):
     node = ICPLocalizationNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except Exception:
+        # while the context is being shut down rcl may raise RCLError from the wait set
+        if rclpy.ok():
+            raise
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':
     main()
-

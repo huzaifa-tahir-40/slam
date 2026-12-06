@@ -1,153 +1,168 @@
+"""
+CSV logger for the odometry experiments (process-noise estimation, report section 6.2).
+
+One row every 50 ms, plain numeric columns:
+
+  time, v, omega, x, y, yaw, wL, wR, phiL, phiR,
+  imu_vx, imu_vy, imu_vz, imu_ax, imu_ay, imu_az, joint_stamp
+
+  v, omega      commanded velocity (/cmd_vel)
+  x, y, yaw     wheel odometry (/odom)
+  wL, wR        /joint_states velocity of the wheel joints
+  phiL, phiR    /joint_states position of the wheel joints [rad]
+  joint_stamp   header stamp of that /joint_states message (robot clock)
+
+About wL / wR: on the real TurtleBot3 the velocity field of /joint_states is the wheel's
+*surface* speed in m/s, in Gazebo it is the joint speed in rad/s.  phiL / phiR are in rad in
+both; the wheel speed that is the same in both worlds is  d(phi)/d(joint_stamp).
+
+Changes with respect to the original logger
+-------------------------------------------
+* no tf_transformations dependency
+* the 36-element covariance arrays are no longer written into single cells (their text
+  contained line breaks, which broke line-oriented CSV readers)
+* the file goes to <workspace>/my_logs/odom_logs/odom_log_<time>.csv (parameter `logs_dir`)
+  instead of overwriting ./odom_log_sim.csv on every run
+* joint names are looked up defensively
+"""
+import csv
+import datetime
+import math
+import os
+
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from geometry_msgs.msg import Vector3
 from geometry_msgs.msg import TwistStamped
 from nav_msgs.msg import Odometry
-from tf_transformations import euler_from_quaternion
 from sensor_msgs.msg import JointState
 from sensor_msgs.msg import Imu
-import csv
-import os
-import numpy as np
+
+
+def yaw_from_quaternion(q) -> float:
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+def default_logs_dir() -> str:
+    """<workspace>/my_logs/odom_logs ; workspace = $SLAM_WS or the directory the node runs in."""
+    ws = os.environ.get('SLAM_WS')
+    ws = os.path.expanduser(ws) if ws else os.getcwd()
+    return os.path.join(ws, 'my_logs', 'odom_logs')
+
 
 class Logger(Node):
     def __init__(self):
-        super().__init__('logger')
-        self.q = np.array([0.0,0.0])
+        super().__init__('odom_logger')
+
+        self.declare_parameter('logs_dir', default_logs_dir())
+        logs_dir = os.path.expanduser(self.get_parameter('logs_dir').value)
+
+        self.q = [0.0, 0.0]
         self.yaw = 0.0
         self.left_wheel_vel = 0.0
         self.right_wheel_vel = 0.0
-        self.vx = 0.0
-        self.vy = 0.0
-        self.vz = 0.0
-        self.ax = 0.0
-        self.ay = 0.0
-        self.az = 0.0
-        self.imu_ang_vel_covariance = None
-        self.imu_linear_acc_covariance = None
-        self.odom_pose_covariance = None
-        self.odom_twist_covariance = None
-        
+        self.left_wheel_pos = float('nan')
+        self.right_wheel_pos = float('nan')
+        self.joint_stamp = float('nan')
+        self.imu_w = [0.0, 0.0, 0.0]
+        self.imu_a = [0.0, 0.0, 0.0]
+
         self.cmd_vel = TwistStamped()
         self.cmd_vel_received = False
         self.robot_received = False
 
-        self.cmd_vel_sub = self.create_subscription(
-            TwistStamped,
-            '/cmd_vel',
-            self.cmd_vel_callback,
-            10
-        )
-        
+        self.cmd_vel_sub = self.create_subscription(TwistStamped, '/cmd_vel', self.cmd_vel_callback, 10)
         # Subscribe to Odometry to get current Pose
-        self.odom_sub = self.create_subscription(                   # subscribe to odometry
-            Odometry,
-            '/odom',
-            self.odom_callback,
-            100
-        )
-        
+        self.odom_sub = self.create_subscription(Odometry, '/odom', self.odom_callback, 100)
         # Subscribe to joint_states
         self.joint_state_sub = self.create_subscription(
-            JointState,
-            '/joint_states',
-            self.joint_states_callback,
-            10
-        )
-        
+            JointState, '/joint_states', self.joint_states_callback, 100)
         # Subscribe to imu
-        self.imu_sub = self.create_subscription(
-            Imu,
-            '/imu',
-            self.imu_callback,
-            10
-        )
+        self.imu_sub = self.create_subscription(Imu, '/imu', self.imu_callback, 100)
 
-        self.file = open('odom_log_sim.csv', 'w', newline='')
+        os.makedirs(logs_dir, exist_ok=True)
+        timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        filepath = os.path.join(logs_dir, f'odom_log_{timestamp}.csv')
+        self.file = open(filepath, 'w', newline='')
         self.writer = csv.writer(self.file)
         self.writer.writerow([
             'time',
-            'v', 'omega', 'x', 'y', 'yaw', 'wL', 'wR', 'odom_pose_cov', 'odom_twist_cov',
+            'v', 'omega', 'x', 'y', 'yaw', 'wL', 'wR', 'phiL', 'phiR',
             'imu_vx', 'imu_vy', 'imu_vz', 'imu_ax', 'imu_ay', 'imu_az',
-            'imu_cov_vel', 'imu_cov_acc'
+            'joint_stamp',
         ])
+        self.get_logger().info(f'Logging to {filepath}')
 
-        self.timer = self.create_timer(
-            0.05,   # 20 Hz
-            self.log_data
-        )
+        self.timer = self.create_timer(0.05, self.log_data)   # 20 Hz
 
     def cmd_vel_callback(self, msg):
-        if not self.cmd_vel_received:
-            self.get_logger().info('DEBUG: first /cmd_vel message received')
         self.cmd_vel = msg
         self.cmd_vel_received = True
-    
+
     def odom_callback(self, msg):
-    
-        self.q = np.array([msg.pose.pose.position.x, msg.pose.pose.position.y])
-        _, _, self.yaw = euler_from_quaternion([ msg.pose.pose.orientation.x, msg.pose.pose.orientation.y, msg.pose.pose.orientation.z, msg.pose.pose.orientation.w ])
-        self.odom_pose_covariance = msg.pose.covariance
-        self.odom_twist_covariance = msg.twist.covariance
+        self.q = [msg.pose.pose.position.x, msg.pose.pose.position.y]
+        self.yaw = yaw_from_quaternion(msg.pose.pose.orientation)
         self.robot_received = True
-    
+
     def joint_states_callback(self, msg):
-        
-        left_idx = msg.name.index("wheel_left_joint")
-        right_idx = msg.name.index("wheel_right_joint")
-        self.left_wheel_vel = msg.velocity[left_idx]
-        self.right_wheel_vel = msg.velocity[right_idx]
-    
+        try:
+            left_idx = msg.name.index('wheel_left_joint')
+            right_idx = msg.name.index('wheel_right_joint')
+        except ValueError:
+            return
+        hi = max(left_idx, right_idx)
+        if len(msg.velocity) > hi:
+            self.left_wheel_vel = msg.velocity[left_idx]
+            self.right_wheel_vel = msg.velocity[right_idx]
+        if len(msg.position) > hi:
+            self.left_wheel_pos = msg.position[left_idx]
+            self.right_wheel_pos = msg.position[right_idx]
+        self.joint_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
     def imu_callback(self, msg):
-    
-        self.vx = msg.angular_velocity.x
-        self.vy = msg.angular_velocity.y
-        self.vz = msg.angular_velocity.z
-        self.ax = msg.linear_acceleration.x
-        self.ay = msg.linear_acceleration.y
-        self.az = msg.linear_acceleration.z
-        self.imu_ang_vel_covariance = msg.angular_velocity_covariance
-        self.imu_linear_acc_covariance = msg.linear_acceleration_covariance
+        self.imu_w = [msg.angular_velocity.x, msg.angular_velocity.y, msg.angular_velocity.z]
+        self.imu_a = [msg.linear_acceleration.x, msg.linear_acceleration.y, msg.linear_acceleration.z]
 
     def log_data(self):
-        if not (
-            self.cmd_vel_received and
-            self.robot_received
-        ):
+        if not (self.cmd_vel_received and self.robot_received):
             self.get_logger().info(
-                f'DEBUG: waiting on -> '
-                f'cmd_vel={self.cmd_vel_received}',
-                throttle_duration_sec=1.0
-            )
+                f'waiting on -> cmd_vel={self.cmd_vel_received}, odom={self.robot_received}',
+                throttle_duration_sec=5.0)
             return
 
         time = self.get_clock().now().nanoseconds / 1e9
-        v = self.cmd_vel.twist.linear.x
-        omega = self.cmd_vel.twist.angular.z
-
         self.writer.writerow([
             time,
-            v, omega, self.q[0], self.q[1], self.yaw, 
-            self.left_wheel_vel, self.right_wheel_vel, self.odom_pose_covariance, self.odom_twist_covariance,
-            self.vx, self.vy, self.vz, self.ax, self.ay, self.az,
-            self.imu_ang_vel_covariance, self.imu_linear_acc_covariance
+            self.cmd_vel.twist.linear.x, self.cmd_vel.twist.angular.z,
+            self.q[0], self.q[1], self.yaw,
+            self.left_wheel_vel, self.right_wheel_vel,
+            self.left_wheel_pos, self.right_wheel_pos,
+            *self.imu_w, *self.imu_a,
+            self.joint_stamp,
         ])
         self.file.flush()
 
     def destroy_node(self):
-        self.file.close()
+        if not self.file.closed:
+            self.file.close()
         super().destroy_node()
+
 
 def main(args=None):
     rclpy.init(args=args)
     node = Logger()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except Exception:
+        # while the context is being shut down rcl may raise RCLError from the wait set
+        if rclpy.ok():
+            raise
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
+
 
 if __name__ == '__main__':
     main()

@@ -1,11 +1,20 @@
 import math
+import signal
+import time
 
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
 from rclpy.duration import Duration
 from nav_msgs.msg import Odometry
 from geometry_msgs.msg import TwistStamped
-from tf_transformations import euler_from_quaternion
+
+
+def yaw_from_quaternion(q) -> float:
+    """Yaw of a geometry_msgs Quaternion (replaces tf_transformations, which is not installed by default)."""
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
 
 class SquareController(Node):
 
@@ -71,8 +80,7 @@ class SquareController(Node):
         self.x = msg.pose.pose.position.x
         self.y = msg.pose.pose.position.y
         
-        q = msg.pose.pose.orientation
-        _, _, self.yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])
+        self.yaw = yaw_from_quaternion(msg.pose.pose.orientation)
         
         self.pose_received = True
         
@@ -183,23 +191,40 @@ class SquareController(Node):
 
                 self.state = "ROTATE"
 
+
+def _raise_keyboard_interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
 def main(args=None):
-
-    rclpy.init(args=args)
-
+    # rclpy's own SIGINT handler shuts the context down before the node can react, and a
+    # publisher of a dead context cannot send anything: the robot would keep driving with the
+    # last command after Ctrl+C.  The signals are therefore handled here, so that the stop
+    # command below still goes out.
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+    # explicit: a process started in the background of a script inherits SIGINT = ignored
+    signal.signal(signal.SIGINT, _raise_keyboard_interrupt)
+    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
     node = SquareController()
-
     try:
         rclpy.spin(node)
-
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
-
+    except Exception:
+        # while the context is being shut down rcl may raise RCLError from the wait set
+        if rclpy.ok():
+            raise
     finally:
-        node.stop_robot()
+        # leave the robot standing
+        try:
+            for _ in range(3):
+                node.stop_robot()
+                time.sleep(0.02)
+        except Exception:
+            pass
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

@@ -1,12 +1,37 @@
+# Artificial potential field: planner (apf_node) and controller (apf_controller).
+#
+# The original values (K_att 5, K_rep 2, Kw 0.5, alpha 0.01) made the repulsive force about
+# 10^4 times larger than the attractive one near an obstacle (|U_rep| up to ~2700 against
+# |U_att| ~0.25) while the heading loop was too slow to follow it.  The values below keep both
+# forces at the same order of magnitude at the edge of the region of influence.
+
 apf_node:
   ros__parameters:
-    K_att: 5.0
-    K_rep: 2.0
-    Rho_knot: 0.3
+    pose_source: ekf        # 'ekf' (/ekf_pred, frame map) or 'odom' (/odom); same as the controller
+    ekf_topic: /ekf_pred
+    K_att: 2.0              # attractive gain (zeta)
+    d_goal: 0.15            # d: quadratic field inside, conic outside [m]  -> |U_att| <= d*K_att = 0.3
+    K_rep: 0.001            # repulsive gain (eta)
+    Rho_knot: 0.30          # rho_0: region of influence, measured from the robot's surface [m]
+    K_tan: 0.6              # tangential term that leads the robot around a head-on obstacle (0 = pure APF)
+    robot_radius: 0.105     # TurtleBot3 Burger
+    rho_min: 0.02           # rho is never taken smaller than this (1/rho^3 stays finite)
+    max_rep: 3.0            # bound on the repulsive gradient
 
 apf_controller:
   ros__parameters:
-    Kv: 0.5
-    Kw: 0.5
-    alpha: 0.01
-    move: True
+    pose_source: ekf
+    ekf_topic: /ekf_pred
+    Kv: 0.5                 # v = min(Kv*|F|, v_max) * max(0, cos(heading error))
+    Kw: 1.5                 # omega = Kw * heading error
+    alpha: 0.25             # low-pass on the force direction, per 50 ms step (1.0 = no filter)
+    v_max: 0.18             # [m/s]
+    w_max: 1.5              # [rad/s]
+    goal_tolerance: 0.04    # stop inside this distance to the goal [m]
+    resume_tolerance: 0.08  # start again only beyond this distance [m]
+    move: True              # False: dry run, nothing is sent to /cmd_vel
+
+apf_logger:
+  ros__parameters:
+    pose_source: ekf
+    ekf_topic: /ekf_pred

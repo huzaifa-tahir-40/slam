@@ -1,279 +1,346 @@
-import rclpy
-from rclpy.node import Node
-from rcl_interfaces.msg import SetParametersResult
-from nav_msgs.msg import Odometry
-from std_msgs.msg import Float32
-from tf_transformations import euler_from_quaternion
-from sensor_msgs.msg import LaserScan
-from geometry_msgs.msg import Vector3
-from geometry_msgs.msg import PoseStamped
-from geometry_msgs.msg import PoseWithCovarianceStamped
+"""
+Artificial potential field planner (report section 5.1).
+
+    F(q) = -grad U_att(q) - grad U_rep(q)
+
+  attractive (5.1.1)   grad U_att = k_att (q - q_goal)                  |q - q_goal| <= d
+                                    d k_att (q - q_goal) / |q - q_goal|   |q - q_goal| >  d
+
+  repulsive (5.1.2)    grad U_rep = -k_rep (1/rho_b - 1/rho_0) / rho_b^2 * grad rho_b    rho_b <= rho_0
+                                    0                                                    rho_b >  rho_0
+                       grad rho_b = (q - b) / |q - b|,   b = closest point of the obstacle
+
+The node publishes the two GRADIENTS (as the original did); the controller forms
+F = -(U_att + U_rep).
+
+Topics
+------
+  in   /scan_filtered   sensor_msgs/LaserScan
+  in   /ekf_pred or /odom  (parameter pose_source)      robot pose
+  in   /goal_pose       geometry_msgs/PoseStamped       (RViz "2D Goal Pose")
+  out  /U_att, /U_rep   geometry_msgs/Vector3           gradients, frame of the pose
+  out  /err_msg         geometry_msgs/Vector3           q - q_goal   (z = distance to the goal)
+"""
 import math
+
 import numpy as np
+
+import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from rcl_interfaces.msg import SetParametersResult
+from sensor_msgs.msg import LaserScan
+from geometry_msgs.msg import Vector3, PoseStamped
+
+from apf_pkg.utils import PoseSource, yaw_from_quaternion
+
 
 class APFNode(Node):
-    
+
     def __init__(self):
         super().__init__('apf_node')
-        
-        self.robot_received = False
-        self.init_x = 0.0
-        self.init_y = 0.0
-        self.init_yaw = 0.0
-        self.q = np.array([0.0, 0.0])
-        self.yaw = 0.0
-        self.init_received = False
-        
-        # Read target pose from command line parameters
-        self.goal_x = 0.0
-        self.goal_y = 0.0
-        self.goal_yaw = 0.0
-        self.q_goal = np.array([self.goal_x, self.goal_y])
-        self.goal_received = False
-        
-        # APF Parameters
-        self.declare_parameter('K_att', 1.0)
-        self.declare_parameter('K_rep', 0.5)
-        self.declare_parameter('Rho_knot', 0.3)
-        self.k_att = self.get_parameter('K_att').value
-        self.k_rep = self.get_parameter('K_rep').value
-        self.rho_knot = self.get_parameter('Rho_knot').value        # region of influence
-        
+
+        # ---- APF parameters ----
+        self.declare_parameter('K_att', 2.0)
+        self.declare_parameter('K_rep', 0.001)
+        self.declare_parameter('Rho_knot', 0.30)       # rho_0: region of influence [m], from the robot's surface
+        self.declare_parameter('d_goal', 0.15)         # d: quadratic field inside, conic field outside [m]
+        # Distances are measured from the robot's body, not from the LiDAR axis: with rho taken
+        # at the sensor the robot touches an obstacle while rho is still 0.1 m.
+        self.declare_parameter('robot_radius', 0.105)  # TurtleBot3 Burger
+        self.declare_parameter('lidar_offset_x', -0.032)
+        self.declare_parameter('rho_min', 0.02)        # rho is clamped here: 1/rho^3 must stay finite
+        self.declare_parameter('max_rep', 3.0)         # bound on |grad U_rep|
+        self.declare_parameter('min_range', 0.12)      # ignore returns from the robot itself
+        self.declare_parameter('cluster_gap', 0.12)    # rays further apart belong to different obstacles [m]
+        self.declare_parameter('min_cluster_points', 2)
+        # Tangential ("vortex") component, as a fraction of the repulsive one, applied only by
+        # obstacles that lie between the robot and the goal.  A pure potential field has a
+        # local minimum in front of an obstacle that is straight ahead; this slides the robot
+        # around it.  0 = the plain field of the report.
+        self.declare_parameter('K_tan', 0.6)
+        self.declare_parameter('rate', 20.0)           # [Hz]
+        self.declare_parameter('scan_topic', '/scan_filtered')
+        self.declare_parameter('scan_timeout', 1.0)    # forget obstacles when the LiDAR goes silent [s]
+
+        gp = self.get_parameter
+        self.k_att = float(gp('K_att').value)
+        self.k_rep = float(gp('K_rep').value)
+        self.rho_knot = float(gp('Rho_knot').value)
+        self.d_goal = float(gp('d_goal').value)
+        self.robot_radius = float(gp('robot_radius').value)
+        self.lidar_offset_x = float(gp('lidar_offset_x').value)
+        self.rho_min = float(gp('rho_min').value)
+        self.max_rep = float(gp('max_rep').value)
+        self.min_range = float(gp('min_range').value)
+        self.cluster_gap = float(gp('cluster_gap').value)
+        self.min_cluster_points = int(gp('min_cluster_points').value)
+        self.k_tan = float(gp('K_tan').value)
+        self.scan_timeout = float(gp('scan_timeout').value)
+
         # Set parameters on run-time
         self.add_on_set_parameters_callback(self.parameter_callback)
-        
-        # Subscribers
-        self.min_distance_sub = self.create_subscription(           # from lidar
-            LaserScan,
-            '/scan_filtered',
-            self.min_distance_callback,
-            qos_profile_sensor_data
-        )
-        
-        # Publishers
-        self.u_att_pub = self.create_publisher(                     # to publish attractive potential gradient
-            Vector3,
-            '/U_att',
-            10
-        )
-        
-        self.u_rep_pub = self.create_publisher(                     # to publish repulsive potential gradient
-            Vector3,
-            '/U_rep',
-            10
-        )
-        
-        self.err_pub = self.create_publisher(
-            Vector3,
-            '/err_msg',
-            10
-        )
-        
-        # Subscribe to Odometry to get current Pose
-        self.odom_sub = self.create_subscription(                   # subscribe to odometry
-            Odometry,
-            '/odom',
-            self.odom_callback,
-            10
-        )
-        
-        # Subscribe to goal-position
-        self.goal_p = self.create_subscription(
-            PoseStamped,
-            '/goal_pose',
-            self.goal_callback,
-            10
-        )
-        
-        # Subscribe to initial-position
-        self.init_p = self.create_subscription(
-            PoseWithCovarianceStamped,
-            '/initialpose',
-            self.init_pose_callback,
-            10
-        )
-        
-        self.lidar_data = None
-        self.distance = 0.0
-        self.angle = 0.0
-        self.angle_increment = 0
-        
-        self.apply_init_pose = False
-        
+
+        # ---- state ----
+        self.pose = PoseSource(self)              # same source as the controller
+        self.q_goal = np.zeros(2)
+        self.goal_yaw = 0.0
+        self.goal_received = False
+        self.scan_points = None                   # (N, 2) obstacle points, robot frame, ordered by angle
+        self.scan_time = None
+        self.tan_side = 0.0                       # side on which the current obstacle is passed
+
+        # ---- TF (only used to bring a goal given in another frame into the pose frame) ----
+        self.tf_buffer = None
+        try:
+            import tf2_ros
+            self.tf_buffer = tf2_ros.Buffer()
+            self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+        except Exception as e:                    # noqa: BLE001
+            self.get_logger().warn(f'TF not available ({e}); goals are used in the frame they come in.')
+
+        # ---- pub/sub ----
+        self.scan_sub = self.create_subscription(
+            LaserScan, gp('scan_topic').value, self.scan_callback, qos_profile_sensor_data)
+        self.goal_sub = self.create_subscription(PoseStamped, '/goal_pose', self.goal_callback, 10)
+
+        self.u_att_pub = self.create_publisher(Vector3, '/U_att', 10)     # attractive potential gradient
+        self.u_rep_pub = self.create_publisher(Vector3, '/U_rep', 10)     # repulsive potential gradient
+        self.err_pub = self.create_publisher(Vector3, '/err_msg', 10)
+
+        self.timer = self.create_timer(1.0 / max(1.0, float(gp('rate').value)), self.calculate_apf)
+        self.get_logger().info(
+            f'APF node started: K_att={self.k_att}, K_rep={self.k_rep}, rho_0={self.rho_knot} m, '
+            f'd={self.d_goal} m. Waiting for a goal on /goal_pose.')
+
     def parameter_callback(self, params):
         for param in params:
             if param.name == 'K_att':
-                self.k_att = param.value
+                self.k_att = float(param.value)
             elif param.name == 'K_rep':
-                self.k_rep = param.value
+                self.k_rep = float(param.value)
             elif param.name == 'Rho_knot':
-                self.rho_knot = param.value
-
+                self.rho_knot = float(param.value)
+            elif param.name == 'd_goal':
+                self.d_goal = float(param.value)
+            elif param.name == 'K_tan':
+                self.k_tan = float(param.value)
+            elif param.name == 'max_rep':
+                self.max_rep = float(param.value)
         return SetParametersResult(successful=True)
-    
-    def min_distance_callback(self, msg):               # taking minimal obstacle distance in body frame
-        ranges = list(msg.ranges)
-        self.lidar_data = ranges
-        valid_readings = [
-            (distance, i) for i, distance in enumerate(ranges) if math.isfinite(distance)
-        ]
-        if not valid_readings:
-            return
-        # Minimum distance
-        min_distance, min_index = min(valid_readings)
-        self.angle_increment = msg.angle_increment
-        self.distance = min_distance
-        self.angle = msg.angle_min
-    
-    def odom_callback(self, msg):
-        
-        if self.apply_init_pose and self.init_received:
-            self.q = np.array([self.init_x, self.init_y])
-            self.yaw = self.init_yaw
-            self.apply_init_pose = False
-            self.robot_received = True
-            self.calculate_apf()
-            return
-            
-        self.q = np.array([msg.pose.pose.position.x, msg.pose.pose.position.y])
-        _, _, self.yaw = euler_from_quaternion([ msg.pose.pose.orientation.x, msg.pose.pose.orientation.y, msg.pose.pose.orientation.z, msg.pose.pose.orientation.w ])
-        self.calculate_apf()
-    
+
+    # ------------------------------------------------------------------
+    def scan_callback(self, msg):
+        """Keep the valid returns of the scan as points in the robot frame."""
+        ranges = np.asarray(msg.ranges, dtype=np.float64)
+        angles = msg.angle_min + np.arange(ranges.shape[0]) * msg.angle_increment
+        valid = np.isfinite(ranges) & (ranges > self.min_range)
+        if msg.range_max > 0.0:
+            valid &= ranges < msg.range_max
+        ranges, angles = ranges[valid], angles[valid]
+        self.scan_points = np.column_stack([ranges * np.cos(angles) + self.lidar_offset_x,
+                                            ranges * np.sin(angles)])
+        self.scan_time = self.get_clock().now().nanoseconds * 1e-9
+
     def goal_callback(self, msg):
-        self.goal_x = msg.pose.position.x
-        self.goal_y = msg.pose.position.y
-        _, _, self.goal_yaw = euler_from_quaternion([ msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z, msg.pose.orientation.w ])
+        gx, gy = msg.pose.position.x, msg.pose.position.y
+        gyaw = yaw_from_quaternion(msg.pose.orientation)
+        goal_frame = msg.header.frame_id.lstrip('/')
+        pose_frame = self.pose.frame_id
+
+        # RViz publishes the goal in its fixed frame.  The potential field lives in the frame
+        # of the robot pose (map for the EKF, odom for the odometry): convert if they differ.
+        if goal_frame and pose_frame and goal_frame != pose_frame:
+            converted = False
+            if self.tf_buffer is not None:
+                try:
+                    tf = self.tf_buffer.lookup_transform(pose_frame, goal_frame, Time())
+                    yaw_t = yaw_from_quaternion(tf.transform.rotation)
+                    c, s = math.cos(yaw_t), math.sin(yaw_t)
+                    gx, gy = (tf.transform.translation.x + c * gx - s * gy,
+                              tf.transform.translation.y + s * gx + c * gy)
+                    gyaw += yaw_t
+                    converted = True
+                except Exception:                 # noqa: BLE001
+                    pass
+            if not converted:
+                self.get_logger().warn(
+                    f"Goal is given in '{goal_frame}' but the robot pose is in '{pose_frame}' and "
+                    f"no transform between them is available: using the goal coordinates as they are.")
+
+        self.q_goal = np.array([gx, gy])
+        self.goal_yaw = gyaw
         self.goal_received = True
-        self.calculate_apf()
-    
-    def init_pose_callback(self, msg):
-        self.init_x = msg.pose.pose.position.x
-        self.init_y = msg.pose.pose.position.y
-        _, _, self.init_yaw = euler_from_quaternion([ msg.pose.pose.orientation.x, msg.pose.pose.orientation.y, msg.pose.pose.orientation.z, msg.pose.pose.orientation.w ])
-        self.apply_init_pose = True
-        self.init_received = True
-    
+        self.tan_side = 0.0
+        self.get_logger().info(f'New goal: ({gx:.3f}, {gy:.3f}) in frame "{pose_frame or goal_frame}"')
+
+    # ------------------------------------------------------------------
     def attractive_potential(self):
-    
-        self.q_goal = np.array([self.goal_x, self.goal_y])
-        # Distance from current pose to goal pose
-        rho = np.linalg.norm(self.q - self.q_goal)
-        # Goal threshold
-        d = 0.05                                # Set to 0.15m away from goal
-        # Attractive potential gradient
-        if rho <= d:
-            U_att_grad = self.k_att * (self.q - self.q_goal)
-        elif rho > d:
-            U_att_grad = d * self.k_att * (self.q - self.q_goal) / rho
-            
-        return U_att_grad
-    
+        """Gradient of U_att: linear in the distance up to d, constant magnitude beyond."""
+        diff = self.pose.q - self.q_goal
+        rho = float(np.linalg.norm(diff))
+        if rho <= self.d_goal:
+            return self.k_att * diff
+        return self.d_goal * self.k_att * diff / rho
+
+    def closest_obstacle_points(self):
+        """
+        Closest point b of every obstacle inside the region of influence, robot frame.
+
+        The potential of the report is defined per obstacle through its closest point.  The
+        original implementation summed the gradient over EVERY ray closer than rho_0: a wall
+        seen by 60 rays pushed 60 times harder than a chair leg seen by 2, and the sum was
+        hundreds of times larger than the attraction.
+        """
+        pts = self.scan_points
+        if pts is None or len(pts) == 0:
+            return np.zeros((0, 2)), np.zeros(0)
+        if self.scan_time is not None and \
+                self.get_clock().now().nanoseconds * 1e-9 - self.scan_time > self.scan_timeout:
+            return np.zeros((0, 2)), np.zeros(0)
+
+        rho = np.hypot(pts[:, 0], pts[:, 1]) - self.robot_radius
+        near = np.flatnonzero(rho <= self.rho_knot)
+        if near.size == 0:
+            return np.zeros((0, 2)), np.zeros(0)
+
+        p, r = pts[near], rho[near]
+        # consecutive near returns that are close to each other belong to the same obstacle
+        gap = np.hypot(np.diff(p[:, 0]), np.diff(p[:, 1])) > self.cluster_gap
+        labels = np.concatenate([[0], np.cumsum(gap)])
+        n_clusters = int(labels[-1]) + 1
+        # the scan is circular: the last cluster may continue into the first one
+        if n_clusters > 1 and np.hypot(*(p[0] - p[-1])) <= self.cluster_gap:
+            labels[labels == n_clusters - 1] = 0
+            n_clusters -= 1
+
+        b, rho_b = [], []
+        for k in range(n_clusters):
+            idx = np.flatnonzero(labels == k)
+            if idx.size < self.min_cluster_points:
+                continue                          # a single stray return is not an obstacle
+            i = idx[np.argmin(r[idx])]
+            b.append(p[i])
+            rho_b.append(r[i])
+        if not b:
+            return np.zeros((0, 2)), np.zeros(0)
+        return np.asarray(b), np.asarray(rho_b)
+
     def repulsive_potential(self):
-    
-        if self.lidar_data is None:
+        """Gradient of U_rep in the frame of the pose (points TOWARDS the obstacles)."""
+        b, rho_b = self.closest_obstacle_points()
+        if len(b) == 0:
+            self.tan_side = 0.0
             return np.zeros(2)
-        
-        U_rep = np.zeros(2)
 
-        for i, distance in enumerate(self.lidar_data):
+        yaw = self.pose.yaw
+        c, s = math.cos(yaw), math.sin(yaw)
+        # direction of the goal in the robot frame
+        to_goal_w = self.q_goal - self.pose.q
+        dist_goal = float(np.linalg.norm(to_goal_w))
+        goal_dir = np.zeros(2)
+        if dist_goal > 1e-6:
+            goal_dir = np.array([c * to_goal_w[0] + s * to_goal_w[1],
+                                 -s * to_goal_w[0] + c * to_goal_w[1]]) / dist_goal
 
-            # Ignore invalid measurements
-            if not math.isfinite(distance):
+        grad = np.zeros(2)                        # robot frame
+        blocking = []                             # (u, magnitude * ahead) of obstacles on the way
+        for bk, rk in zip(b, rho_b):
+            rho = max(float(rk), self.rho_min)
+            norm_b = float(np.hypot(bk[0], bk[1]))
+            if rho >= self.rho_knot or norm_b < 1e-6:
                 continue
+            u = bk / norm_b                       # robot -> obstacle  ( = -grad rho_b )
+            magnitude = self.k_rep * (1.0 / rho - 1.0 / self.rho_knot) / (rho * rho)
+            # an obstacle that is further away than the goal must not push the robot off a
+            # goal it is about to reach ("goal non-reachable with obstacles nearby")
+            if dist_goal < rho + self.robot_radius:
+                magnitude *= (dist_goal / (rho + self.robot_radius)) ** 2
+            grad += magnitude * u
 
-            # Ignore zero/negative measurements
-            if distance <= 0.0:
-                continue
+            ahead = float(u @ goal_dir)           # > 0: the obstacle is on the way to the goal
+            if ahead > 0.0:
+                blocking.append((u, magnitude * ahead))
 
-            # Only obstacles inside the influence region contribute
-            if distance > self.rho_knot:
-                continue
+        if self.k_tan > 0.0 and blocking:
+            # Choose the passing side once and keep it while the way is blocked, so the robot
+            # does not flip from one side to the other in front of a symmetric obstacle.
+            if self.tan_side == 0.0:
+                # z of (u x goal_dir) > 0: the goal is to the left of the obstacle
+                vote = sum(m * float(u[0] * goal_dir[1] - u[1] * goal_dir[0]) for u, m in blocking)
+                total = sum(m for _, m in blocking)
+                self.tan_side = 1.0 if vote >= -0.05 * total else -1.0
+            for u, m in blocking:
+                t = self.tan_side * np.array([-u[1], u[0]])      # u rotated by +-90 deg
+                grad -= self.k_tan * m * t                       # force = -gradient
+        elif not blocking:
+            self.tan_side = 0.0
 
-            # LiDAR angle in robot/body frame
-            ang = self.angle + i * self.angle_increment
+        n = float(np.linalg.norm(grad))
+        if n > self.max_rep:
+            grad *= self.max_rep / n
 
-            # Obstacle position relative to robot, body frame
-            obstacle_x_b = distance * math.cos(ang)
-            obstacle_y_b = distance * math.sin(ang)
+        # robot frame -> frame of the pose
+        return np.array([c * grad[0] - s * grad[1], s * grad[0] + c * grad[1]])
 
-            # Transform obstacle vector into world frame
-            obstacle_x = (
-                obstacle_x_b * math.cos(self.yaw)
-                - obstacle_y_b * math.sin(self.yaw)
-            )
-
-            obstacle_y = (
-                obstacle_x_b * math.sin(self.yaw)
-                + obstacle_y_b * math.cos(self.yaw)
-            )
-
-            # Unit vector pointing from obstacle -> robot
-            rho_grad = np.array([
-                obstacle_x,
-                obstacle_y
-            ]) / distance
-
-            # Repulsive force magnitude
-            magnitude = (
-                self.k_rep
-                * (1.0 / distance - 1.0 / self.rho_knot)
-                / (distance ** 2)
-            )
-
-            # Contribution of this LiDAR ray
-            U_rep += magnitude * rho_grad
-            
-        return U_rep        
-    
     def calculate_apf(self):
-    
-        if not self.robot_received or not self.goal_received:
-            if not self.robot_received:
-                self.get_logger().warn("Waiting for /initialpose before running APF", throttle_duration_sec=5.0)
+        if not self.goal_received:
+            return
+        if not self.pose.received:
+            self.get_logger().warn(
+                f'Waiting for the robot pose (pose_source={self.pose.source}) before running APF',
+                throttle_duration_sec=5.0)
             return
 
         U_att = self.attractive_potential()
         U_rep = self.repulsive_potential()
-        
-        # Publish attractive force
+
+        # Publish attractive gradient
         att_msg = Vector3()
-        att_msg.x = U_att[0]
-        att_msg.y = U_att[1]
+        att_msg.x = float(U_att[0])
+        att_msg.y = float(U_att[1])
         att_msg.z = 0.0
-        
         self.u_att_pub.publish(att_msg)
-        
-        # Publish repulsive force
+
+        # Publish repulsive gradient
         rep_msg = Vector3()
-        rep_msg.x = U_rep[0]
-        rep_msg.y = U_rep[1]
+        rep_msg.x = float(U_rep[0])
+        rep_msg.y = float(U_rep[1])
         rep_msg.z = 0.0
-        
         self.u_rep_pub.publish(rep_msg)
-        
+
+        err = self.pose.q - self.q_goal
+        err_msg = Vector3()
+        err_msg.x = float(err[0])
+        err_msg.y = float(err[1])
+        err_msg.z = float(np.linalg.norm(err))
+        self.err_pub.publish(err_msg)
+
         self.get_logger().info(
             f"Attractive: ({U_att[0]:.2f},{U_att[1]:.2f}) "
             f"Repulsive: ({U_rep[0]:.2f},{U_rep[1]:.2f}) "
-            f"Goal: ({self.goal_x}, {self.goal_y}) "
-            f"Robot: ({self.q[0]:.3f}, {self.q[1]:.3f})"
-        )
-        
-        err_x = self.q[0] - self.goal_x
-        err_y = self.q[1] - self.goal_y
-        err_msg = Vector3()
-        err_msg.x = err_x
-        err_msg.y = err_y
-        err_msg.z = 0.0
-        self.err_pub.publish(err_msg)
-    
-def main(args=None):
+            f"Goal: ({self.q_goal[0]:.2f}, {self.q_goal[1]:.2f}) "
+            f"Robot: ({self.pose.q[0]:.3f}, {self.pose.q[1]:.3f}) dist {err_msg.z:.3f}",
+            throttle_duration_sec=1.0)
 
+
+def main(args=None):
     rclpy.init(args=args)
     node = APFNode()
-    rclpy.spin(node)
-    node.destroy_node()
-    rclpy.shutdown()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    except Exception:
+        # while the context is being shut down rcl may raise RCLError from the wait set
+        if rclpy.ok():
+            raise
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
 
 if __name__ == '__main__':
     main()
