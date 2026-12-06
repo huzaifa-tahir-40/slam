@@ -608,6 +608,127 @@ ros2 launch robot_bringup bringup_cmd_no_icp.launch.py
 ros2 launch robot_bringup start_cmd.launch.py
 ```
 
+## 8.1 Debugging notes (December 2026)
+
+The filter that "was not converging", the jumping map and the unstable potential field were
+revisited four months after the internship. This section lists what was wrong, what was changed
+and how to run the result. The equations of sections 3 to 6 are unchanged; what changed is how
+they are fed. A longer version with the original and the fixed code side by side and with
+figures is in [Debugging-Report.pdf](Debugging-Report.pdf).
+
+### 8.1.1 How to run
+
+```bash
+cd <workspace>            # the folder that contains src/ and map.csv
+colcon build && source install/setup.bash
+
+# 1. make a map (drive the robot around, then save)
+ros2 launch lidar_odom make_map.launch.py
+ros2 service call /save_map std_srvs/srv/Trigger      # -> maps/map_<time>.csv, also saved on Ctrl+C
+cp maps/map_<time>.csv map.csv
+
+# 2. localise and navigate
+ros2 launch robot_bringup bringup.launch.py            # ICP + EKF + APF
+#   or  bringup_map.launch.py                          # scan-vs-map EKF + APF, no ICP
+#   add  move:=false  for a dry run (forces are computed, the robot is not commanded)
+#   add  use_sim_time:=true  in Gazebo,  csv_path:=/path/to/map.csv  for another map
+```
+
+In RViz2 set the fixed frame to `odom`, show `/map_pointcloud` and `/scan`, give the
+"2D Pose Estimate" where the robot is on the map and then a "2D Goal Pose".
+
+The map is looked for in `$SLAM_WS`, else in the colcon workspace the packages were built in,
+else in the current directory (the original code only worked in `~/apf_ws`). Logs go to
+`<workspace>/my_logs/`.
+
+| Topic | Frame | Meaning |
+|---|---|---|
+| `/map_reference` | `map` | saved map after the initial-pose transform (eq. of section 4.1). Never moves; ICP and the map EKF register against it |
+| `/map_pointcloud` | `odom` | the same map moved on top of the scan (recursive update of section 4.1.1), for display |
+| TF `map -> odom` | | the accumulated correction |
+| `/icp/pose` | `map` | ICP pose, stamped with the stamp of the scan it was computed from |
+| `/ekf_pred`, `/ekf_pred_map` | `map` | EKF with ICP pose measurement / EKF with scan-vs-map measurement |
+
+### 8.1.2 What was wrong
+
+**EKF (`ekf_node`) - why it did not converge**
+
+1. The yaw innovation $\theta_{icp}-\hat\theta$ was not wrapped to $[-\pi,\pi)$. Near $\pm\pi$ the innovation was $2\pi$ (6.27 rad was recorded) and one update threw the state across the room.
+2. The filter ran on a 50 Hz timer and applied the correction on every tick, but ICP delivers 10 poses per second: every measurement was fused about five times. The covariance shrank as if five independent sensors had been read, and the pose being fused was up to 0.2 s old while it was compared with the current prediction. Each ICP pose is now used once, and it is carried from the scan stamp to "now" with the filter's own dead reckoning before the update.
+3. $G_kQG_k^T$ is of the order $10^{-10}$ per 20 ms step ($\Delta t\,r/2 \approx 3\cdot10^{-4}$, $Q\approx10^{-3}$). With nothing else added, $P$ collapsed, $K\to0$ and the filter repeated the odometry and could not recover from a wrong start. $Q$ only describes encoder noise; slip, tile joints and calibration are not in it. A motion-proportional term was added ($4\cdot10^{-4}\,\mathrm{m^2}$ per metre, $2\cdot10^{-4}\,\mathrm{rad^2}$ per radian) and tuned on the recorded bag until the innovations were white.
+4. `/joint_states.velocity` on the real TurtleBot3 is the wheel surface speed in m/s, not rad/s (in Gazebo it is rad/s). The velocity terms of $F_k$ were therefore 30 times too small on the robot, and the state was propagated with the `/odom` twist while the covariance was propagated with the joint speeds. Wheel speeds are now reconstructed from pose increments (`/odom`) or encoder position increments (`/joint_states`), which are the same in both worlds.
+5. $\hat Q_W$ of section 6.2 is ordered $[L,R]$, the columns of $G_k$ are $[R,L]$; the two diagonal entries were swapped.
+6. $P=(I-KC)P$ loses symmetry and positive definiteness in floating point. Replaced by the Joseph form $P=(I-KC)P(I-KC)^T+KRK^T$ with a symmetrisation, and `inv` by `solve`.
+7. $\Delta t$ came from the node's wall clock instead of the message stamps, so timer jitter went straight into the prediction.
+8. `/initialpose` was only read at the first timer tick, which is always before the click in RViz: the filter started at the origin whatever the initial pose was.
+9. Nothing rejected a bad measurement, and ICP published results that had not converged. There is now a $\chi^2$ gate on the normalised innovation (16.27, 3 dof) that reopens after three consecutive rejections.
+10. The ICP covariance was $\mathrm{rmse}^2(J^TJ)^{-1}$ with floors of $10^{-3}$ and $10^{-5}$, unrelated to the real scatter (measured on the bag: 6 mm and 4 mrad). $R$ is now consistent with it (normalised innovation squared about 0.8 to 1.4 for 3 degrees of freedom).
+
+**Recursive map update (`map_loader`, `icp_localization_node`) - why the map jumped**
+
+1. The map loader re-published the moved map on `/map_pointcloud`, the same topic ICP used as its reference, and it always re-derived the moved map from the untouched CSV points. The pose ICP returned was relative to the moved map but was applied to the original one, so the map alternated between two positions on every scan (median jump 7 cm, up to 0.6 m on the bag) and took ICP and the EKF with it. The reference (`/map_reference`) and the display (`/map_pointcloud`) are now separate, and the correction is $C_k = T_{odom}(k)\,T_{icp}(k)^{-1}$, the closed form of $p^+_{map}=R^T(p^-_{map}-t)$.
+2. The translation of that update was computed as $t_{odom}-R_{odom}\,t$; composing $T_{odom}T_{icp}^{-1}$ gives $t_{odom}-R_{odom}R^{T}t$. The missing $R^T$ grows with the heading difference between the map and the odometry frame. The update also used the latest odometry instead of the odometry at the stamp of the scan.
+3. The ICP initial guess was the last EKF pose (itself made from ICP), with no motion between scans, and correspondences were gated at 0.1 m: one fast turn and ICP had no correspondences left. The guess is now the last pose moved by the odometry increment between the two scan stamps, with a coarse (0.4 m) then fine (0.1 m) gate.
+4. The initial-pose transform assumed the robot was at the odometry origin and that the pose was clicked on the raw CSV rather than on the map as displayed.
+5. Smaller ones: the early return of `icp_2d` returned 7 values where 9 were unpacked; the 3.2 cm LiDAR offset was ignored; the KD-tree of the map was rebuilt for every scan; the latched map was subscribed with a volatile QoS.
+
+**Mapping (`icp_mapping`)**: scans were accumulated with raw odometry only (the latest `/odom` message, not the one at the stamp of the scan), so drift was baked into the map and walls were drawn several times. Each key-frame scan is now registered against the map built so far before it is inserted (`use_icp:=false` gives the old behaviour).
+
+**LiDAR filter**: the MAD scale had a fallback of $10^{-6}$; on a smooth wall it rejected every point more than a few micrometres from the local median. The scale is now bounded below by the sensor noise.
+
+**Scan-vs-map EKF (`ekf_with_mapping`)**: every return was paired with the nearest map point within 1 m and treated as a range and bearing measurement of that point, and one Kalman update was run per ray with all innovations computed at the prior. The nearest wall point is almost never the point the ray hit, and 200 sequential updates of the same error made the covariance collapse (reported $\sigma$ 0.4 mm at 14 cm real error). Now: expected range along the ray for wall points, range and bearing only for isolated objects, association gate 0.12 m, all returns of a scan fused in one iterated update.
+
+**Artificial potential field**
+
+1. The controller subscribed to `/ekf_pred` with the wrong message type, never received a pose and steered with $\theta=0$, while the planner used `/odom`. Both now take the same pose (`pose_source`).
+2. The repulsive gradient was summed over every ray inside $\rho_0$: a wall seen by 60 rays pushed 60 times harder than a chair leg, and $|\nabla U_{rep}|$ reached 2700 against $|\nabla U_{att}|\approx0.25$. It is now taken from the closest point of each obstacle (section 5.1.2), with $\rho$ measured from the robot's surface and bounded below.
+3. The stop condition was $|F|<10^{-6}$, which with $F=k_{att}(q-q_{goal})$ means a fraction of a micrometre from the goal: it never triggered. At the goal $F\to0$, $\mathrm{atan2}(F_y,F_x)$ is noise and the robot kept turning (Figure 27). The controller now stops inside 4 cm of the goal and restarts only beyond 8 cm.
+4. $v=K_v|F|$ did not depend on the heading error, so the robot drove forward at full speed while pointing the wrong way, and $\omega$ was limited to $\pm5$ rad/s (the Burger does 2.84). Now $v=\min(K_v|F|,v_{max})\max(0,\cos e_\theta)$.
+5. Head-on obstacles are a local minimum of a pure potential field; a tangential component (`K_tan`, 0 to disable) leads the robot around them.
+6. The gains were retuned for the corrected field: `K_att` 5 → 2, `K_rep` 2 → 0.001, `Kw` 0.5 → 1.5. `alpha` was declared but never used; it is now the low-pass factor applied to the force at every control step (0.25 at 20 Hz). See `apf_pkg/config/apf.yaml`.
+
+**Infrastructure**: `tf_transformations` (not installed with ROS 2 Jazzy) is no longer needed; `bringup_map.launch.py` included a file that does not exist; `lidar_pkg_no_icp.launch.py` still started ICP; six logger nodes were all called `logger` (three of them run together in the bringup); the EKF logger read the 3x3 gain as 2x2; loggers wrote arrays with line breaks into CSV cells; the path driver counted timer ticks instead of time and drove two circles per loop; on Ctrl+C the last velocity command stayed active, because the stop message was sent after rclpy had already shut the context down (the four nodes that command velocity now handle SIGINT and SIGTERM themselves and send zero first).
+
+### 8.1.3 Results
+
+Recorded lab run (`my_bag`, 248 s), mean error after the robot starts moving, against an offline scan-to-map registration of every scan (itself accurate to about a centimetre):
+
+| | position | heading |
+|---|---|---|
+| wheel odometry | 0.117 m | 0.199 rad |
+| original ICP / EKF | 0.6 to 1.1 m (lost) | 0.3 to 0.9 rad |
+| original `ekf_with_mapping` | 0.142 m | 0.019 rad |
+| ICP | 0.008 m | 0.003 rad |
+| EKF (`ekf_node`) | 0.007 m | 0.004 rad |
+| EKF (`ekf_with_mapping`) | 0.011 m | 0.005 rad |
+
+The displayed map now moves 4 mm (median) between updates instead of 7 cm.
+
+The same bag played with `ros2 bag play` into the built nodes gives the same picture: ICP 0.007 m / 0.003 rad, `ekf_node` 0.007 m / 0.004 rad, `ekf_with_mapping` 0.010 m / 0.004 rad.
+
+Mapping and navigation were tested in a 2D simulation (differential drive, LDS-02-like scan, odometry drift and slip): map points lie within 2.5 cm of the true walls (95th percentile; 11.3 cm before), and 15 of 15 navigation scenarios (obstacle head-on and offset, goal behind the robot, wrong initial pose, odometry not starting at zero) reach the goal within 4 cm without touching anything. The original code in the same standard scenario touches the obstacle and is still circling 1.18 m from the goal after 66 s.
+
+The launch files were then run unchanged in Gazebo (TurtleBot3 world, nine pillars), compared with Gazebo's true pose:
+
+| Session | What was done | Result |
+|---|---|---|
+| 1: small map | map from one 0.35 m circle, then three goals with `bringup.launch.py` and `bringup_map.launch.py` | map points within 2.2 cm of the true pillar surfaces (95 %). Goals reached at 4.2, 3.7 and 1.8 cm. Filter error while driving 1.0 to 1.3 cm |
+| 2: other start, imperfect initial pose | robot started elsewhere and turned by 2.4 rad; initial pose given 3.6 cm and 0.05 rad off; two goals | 6 mm and 5 mrad after anchoring. Goals reached at 3.3 and 2.8 cm. Filter error while driving 1.3 to 1.8 cm |
+| 3: map of the whole area | the potential field (on odometry) drove a 7 m loop through the pillars while mapping; then five goals on the new map | mapping pose 5 mm (max 14 mm) while odometry was up to 32 cm and 0.19 rad off. Goals reached at 2.9 to 3.8 cm. Filter error 4 to 7 mm, max 16 mm |
+
+In all sessions the smallest gap between the robot and a pillar was 9.7 cm, the commands stayed within 0.18 m/s and 1.5 rad/s, and no node raised an error. All four bringup launch files exit within one second of Ctrl+C, and the last message on `/cmd_vel` is zero.
+
+Two things to keep in mind on the robot:
+
+- **Map the whole area.** With the small map of sessions 1 and 2 the estimate was biased by 1.5 to 2 cm among the pillars, because the map only held the pillar faces seen from the mapping circle. With the full map of session 3 the bias disappeared.
+- **The initial pose must be roughly right.** A click error of a few centimetres and a few degrees is corrected within seconds. With a grossly wrong pose (76° off in one test) ICP rejects every scan and the filter runs on odometry with a growing covariance; it does not jump to a wrong place, but it does not find the right one either. Give the pose again.
+
+**Not tested on the real robot.** Localisation is verified on the recorded bag; mapping and navigation only in simulation, because the bag contains no navigation. For the first run on the robot use `move:=false` and watch `/U_att` and `/U_rep` while moving the robot by hand, then a low `v_max`.
+
+Things that are still approximations: the scan is treated as taken at its header stamp (de-skewing made registration worse on the LDS-02 data, so it is off by default), the effective wheel separation measured on the bag is 0.175 m rather than 0.160 m (only matters with `input_source:=joint_states`), and the potential field remains a local method (the tangential term gets the robot round single obstacles, not out of a dead end).
+
+The `build/`, `install/` and `log/` folders in this repository were made from the old code; run `colcon build` again before use.
+
 ## Conclusion
 
 During the internship I highly focused on understanding the Kalman Filter and learning ROS2. Everything implemented throughout the internship was self-learned during the internship period and then implemented. Though EKF was not properly tuned by the end of internship, ROS bag has been created to keep improving the project.
