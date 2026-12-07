@@ -1,4 +1,4 @@
-<video src="Result.mp4" width="640" controls></video>
+[Demo Video](Result.mp4)
 
 ## 1.1 Introduction
 
