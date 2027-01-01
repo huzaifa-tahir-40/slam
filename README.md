@@ -1,3 +1,5 @@
+Demo: https://www.youtube.com/watch?v=BPnMP2kNC50
+
 ## 1.1 Introduction
 
 Localization involves making the robot know where it is in the environment. Mapping involves building geometric structure of the environment using sensors like LiDAR and RGB cameras. In this project localization was done using Extended Kalman Filter and simultaneous Mapping was done using Iterative Closest Point algorithm. Results included the differential drive mobile robot navigating itself towards the goal position while avoiding obstacles using an Artificial Potential Field.
