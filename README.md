@@ -1,30 +1,21 @@
-YouTube: [Demo Video](https://youtu.be/DyoLSHLb0uI)
-
 ## 1.1 Introduction
 
 Localization involves making the robot know where it is in the environment. Mapping involves building geometric structure of the environment using sensors like LiDAR and RGB cameras. By the end of 8-weeks internship localization was done using Extended Kalman Filter and simultaneous Mapping was done using Iterative Closest Point algorithm. Results included the differential drive mobile robot navigating itself towards the goal position while avoiding obstacles using an Artificial Potential Field.
 
-## 2.1 TurtleBot3 Burger
+## 2.1 Yahboom MicroROS V2
 
-TurtleBot3 Burger is an open-source mobile robot designed for education, research, and robotics development. It is developed by ROBOTIS in collaboration with the Open Source Robotics Foundation (OSRF) and is widely used for learning Robot Programming.
+The Yahboom MicroROS V2 is a small two-wheel differential drive robot. Its control board runs micro-ROS, so the robot has no ROS computer of its own: the board sends its sensor data over Wi-Fi to a micro-ROS agent on a computer, and all the nodes of this project run on that computer.
 
 ### 2.1.1 Specifications
 
 It is a differential drive equipped with:
 
-1. 2D LiDAR
+1. 2D LiDAR (T-mini Plus)
 2. Wheel encoders
 3. IMU
-4. Raspberry Pi 4B
-5. OpenCR controller
+4. ESP32 based micro-ROS control board
 
-<p align="center">
-  <img src="images/fig01-turtlebot3.png" alt="TurtleBot3 Burger" width="45%">
-  <img src="images/fig02-opencr.png" alt="OpenCR controller" width="45%">
-</p>
-<p align="center"><em>Figure 1 - TurtleBot3 &nbsp;&nbsp;&nbsp;&nbsp; Figure 2 - OpenCR</em></p>
-
-It can travel at a maximum speed of ~0.22 m/s linear speed and ~2.84 rad/s maximum angular velocity. Raspberry Pi acts as main computer and OpenCR controller is used for motor and sensor management.
+The firmware uses a wheel radius of 0.03375 m and a wheel separation of 0.1714 m. In this project the robot is limited to 0.15 m/s linear speed and 1.2 rad/s angular velocity. The control board reads the encoders, IMU and LiDAR, drives the motors, and publishes the wheel odometry on `/odom_raw`, the IMU on `/imu` and the LiDAR on `/scan`; it takes velocity commands on `/cmd_vel`.
 
 ## 3.1 Odometry
 
@@ -84,6 +75,20 @@ $$^{W}\theta_{k+1} = {^{W}\theta_k} + w_k \Delta t$$
 ### 3.1.1 Problems with Odometry
 
 As we are integrating velocities to get position, any noise in wheel encoders is likely to accumulate. Also wheels can go little more further because of the slip on the floor or get slowed down because of rough path but the odometry model will still predict the robot to be moving with steady rate. This phenomenon of wheel slippage and accumulation of errors is also called Dead Reckoning in literature. So odometry alone is not a reliable estimate of robot's pose and we will need pose estimate from other sources.
+
+### 3.2 Nodes used
+
+The odometry itself is computed by the robot's control board and arrives on `/odom_raw`. The nodes of the `odom_cmd` package drive the robot and record the odometry:
+
+| Node | What it does |
+|---|---|
+| `cmd_robot_path` | drives a closed path (square or circle) with timed velocity commands, without feedback |
+| `cmd_robot` | drives to a list of goal points using the odometry pose as feedback |
+| `logger` | writes the commanded velocity, the odometry pose, the wheel speeds and the IMU to a CSV file |
+
+```bash
+ros2 launch odom_cmd odom_log.launch.py      # cmd_robot_path + logger
+```
 
 ## 4.1 Mapping using 2D LiDAR
 
@@ -186,6 +191,24 @@ $$^{W}T_Q = {^{W}T_P}\,{^{P}T_Q}$$
 
 <p align="center"><img src="images/fig17-icp-pose-estimation.png" alt="Figure 17" width="45%"></p>
 <p align="center"><em>Figure 17 - Estimating pose using ICP</em></p>
+
+### 4.2 Nodes used
+
+All nodes are in the `lidar_odom` package.
+
+| Node | What it does |
+|---|---|
+| `filter_lidar` | removes invalid and out-of-range returns from `/scan` and publishes `/scan_filtered` |
+| `icp_mapping` | makes the map (4.1): places every scan with the odometry, corrects it with ICP against the map made so far, and saves `maps/map_<time>.csv` |
+| `map_loader` | loads the saved map, transforms it with the initial pose given in RViz2, and publishes `/map_reference`, `/map_pointcloud` and `/scan_transformed` |
+| `icp_localization_node` | estimates the pose of the robot by matching every scan to the map with ICP (4.1.1 to 4.1.3), published on `/icp/pose` |
+| `logger` | writes the odometry and ICP poses to a CSV file |
+
+```bash
+ros2 launch lidar_odom make_map.launch.py    # making a map:   filter_lidar + icp_mapping
+python3 use_map.py                           # use the newest saved map (copies it to map.csv)
+ros2 launch lidar_odom lidar_pkg.launch.py   # ICP on the map: filter_lidar + map_loader + icp_localization_node + logger
+```
 
 ## 5.1 Navigation and Obstacle Avoidance using Artificial Potential Field
 
@@ -297,6 +320,22 @@ The algorithm was tested by setting a target position which moved the robot, in 
   <img src="images/fig25-distance-error-plot.png" alt="Figure 25" width="30%">
 </p>
 <p align="center"><em>Figure 23 - Attractive field &nbsp;&nbsp;&nbsp;&nbsp; Figure 24 - Repulsive field &nbsp;&nbsp;&nbsp;&nbsp; Figure 25 - Distance error</em></p>
+
+### 5.3 Nodes used
+
+Both nodes are in the `apf_pkg` package.
+
+| Node | What it does |
+|---|---|
+| `apf_node` | the planner: computes the attractive force from the goal (5.1.1) and the repulsive force from `/scan_filtered` (5.1.2), and publishes them on `/U_att` and `/U_rep` |
+| `apf_controller` | the law of control (5.1.3): turns the force into linear and angular velocity on `/cmd_vel`, and stops the robot at the goal |
+| `logger` | writes the pose, the forces and the commands to a CSV file |
+
+```bash
+ros2 launch apf_pkg apf_launch.launch.py     # apf_node + apf_controller + logger
+```
+
+The goal is given with "2D Goal Pose" in RViz2. The pose comes from the Extended Kalman Filter of section 6 when it is running (`pose_source:=ekf`), otherwise from the odometry.
 
 ## 6.1 Extended Kalman Filter
 
@@ -569,6 +608,46 @@ The following result was obtained using MATLAB:
 <p align="center"><img src="images/fig31-qw-covariance.png" alt="Figure 31" width="35%"></p>
 <p align="center"><em>Figure 31 - Process noise covariance of odometry</em></p>
 
+### 6.3 Nodes used
+
+Both filters are in the `ekf_pkg` package. They use the same odometry prediction model (6.1.4.1) and differ in the measurement.
+
+| Node | What it does |
+|---|---|
+| `ekf_node` | prediction from the odometry, correction with the ICP pose on `/icp/pose`; publishes `/ekf_pred` |
+| `ekf_with_mapping` | prediction from the odometry, correction by comparing the LiDAR scan directly with the map (the LiDAR measurement model of 6.1.4.2, no ICP); publishes `/ekf_pred_map` |
+| `logger`, `logger_map` | write the odometry, measurement and filter poses to a CSV file, for `ekf_node` and `ekf_with_mapping` |
+
+```bash
+ros2 launch ekf_pkg ekf_pkg.launch.py        # ekf_node + logger
+ros2 launch ekf_pkg ekf_pkg_map.launch.py    # ekf_with_mapping + logger_map
+```
+
+### 6.4 Launch files for the whole process
+
+The `robot_bringup` package starts the nodes of sections 4, 5 and 6 together, so one command runs localization and navigation.
+
+| Launch file | Nodes it starts | Use |
+|---|---|---|
+| `bringup.launch.py` | `filter_lidar`, `map_loader`, `icp_localization_node`, `ekf_node`, `apf_node`, `apf_controller`, loggers | ICP + EKF + potential field: the robot drives itself to the goal |
+| `bringup_map.launch.py` | `filter_lidar`, `map_loader`, `ekf_with_mapping`, `apf_node`, `apf_controller`, loggers | scan-vs-map EKF + potential field, without ICP: the robot drives itself to the goal |
+| `bringup_cmd.launch.py` | `filter_lidar`, `map_loader`, `icp_localization_node`, `ekf_node`, loggers | ICP + EKF only: localization while the robot is driven by hand |
+| `bringup_cmd_no_icp.launch.py` | `filter_lidar`, `map_loader`, `ekf_with_mapping`, loggers | scan-vs-map EKF only: localization while the robot is driven by hand |
+| `start_cmd.launch.py` | `cmd_robot_path`, `logger` | drives the square or circle path of section 3 |
+
+The whole process on the robot:
+
+```bash
+# 1. make a map: drive the robot around the room, then stop with Ctrl+C (the map is saved)
+ros2 launch lidar_odom make_map.launch.py
+python3 use_map.py
+
+# 2. localize and navigate on that map
+ros2 launch robot_bringup bringup_map.launch.py       # or bringup.launch.py
+```
+
+After step 2, in RViz2 give the "2D Pose Estimate" where the robot is on the map and then a "2D Goal Pose". Add `move:=false` to compute everything without moving the robot.
+
 ## 7.1 Deliverables
 
 This work is easily available on GitHub: [https://github.com/huzaifa-tahir-40/slam](https://github.com/huzaifa-tahir-40/slam)
@@ -634,6 +713,8 @@ ros2 launch robot_bringup bringup.launch.py            # ICP + EKF + APF
 #   or  bringup_map.launch.py                          # scan-vs-map EKF + APF, no ICP
 #   add  move:=false  for a dry run (forces are computed, the robot is not commanded)
 #   add  use_sim_time:=true  in Gazebo,  csv_path:=/path/to/map.csv  for another map
+#   the robot's settings (topics, wheel geometry, limits) come from
+#        src/robot_bringup/config/microros_v2.yaml (8.1.4)
 ```
 
 In RViz2 set the fixed frame to `odom`, show `/map_pointcloud` and `/scan`, give the
@@ -658,7 +739,7 @@ else in the current directory (the original code only worked in `~/apf_ws`). Log
 1. The yaw innovation $\theta_{icp}-\hat\theta$ was not wrapped to $[-\pi,\pi)$. Near $\pm\pi$ the innovation was $2\pi$ (6.27 rad was recorded) and one update threw the state across the room.
 2. The filter ran on a 50 Hz timer and applied the correction on every tick, but ICP delivers 10 poses per second: every measurement was fused about five times. The covariance shrank as if five independent sensors had been read, and the pose being fused was up to 0.2 s old while it was compared with the current prediction. Each ICP pose is now used once, and it is carried from the scan stamp to "now" with the filter's own dead reckoning before the update.
 3. $G_kQG_k^T$ is of the order $10^{-10}$ per 20 ms step ($\Delta t\,r/2 \approx 3\cdot10^{-4}$, $Q\approx10^{-3}$). With nothing else added, $P$ collapsed, $K\to0$ and the filter repeated the odometry and could not recover from a wrong start. $Q$ only describes encoder noise; slip, tile joints and calibration are not in it. A motion-proportional term was added ($4\cdot10^{-4}\,\mathrm{m^2}$ per metre, $2\cdot10^{-4}\,\mathrm{rad^2}$ per radian) and tuned on the recorded bag until the innovations were white.
-4. `/joint_states.velocity` on the real TurtleBot3 is the wheel surface speed in m/s, not rad/s (in Gazebo it is rad/s). The velocity terms of $F_k$ were therefore 30 times too small on the robot, and the state was propagated with the `/odom` twist while the covariance was propagated with the joint speeds. Wheel speeds are now reconstructed from pose increments (`/odom`) or encoder position increments (`/joint_states`), which are the same in both worlds.
+4. `/joint_states.velocity` on the robot used during the internship is the wheel surface speed in m/s, not rad/s (in Gazebo it is rad/s). The velocity terms of $F_k$ were therefore 30 times too small on the robot, and the state was propagated with the `/odom` twist while the covariance was propagated with the joint speeds. Wheel speeds are now reconstructed from pose increments (`/odom`) or encoder position increments (`/joint_states`), which are the same in both worlds.
 5. $\hat Q_W$ of section 6.2 is ordered $[L,R]$, the columns of $G_k$ are $[R,L]$; the two diagonal entries were swapped.
 6. $P=(I-KC)P$ loses symmetry and positive definiteness in floating point. Replaced by the Joseph form $P=(I-KC)P(I-KC)^T+KRK^T$ with a symmetrisation, and `inv` by `solve`.
 7. $\Delta t$ came from the node's wall clock instead of the message stamps, so timer jitter went straight into the prediction.
@@ -685,7 +766,7 @@ else in the current directory (the original code only worked in `~/apf_ws`). Log
 1. The controller subscribed to `/ekf_pred` with the wrong message type, never received a pose and steered with $\theta=0$, while the planner used `/odom`. Both now take the same pose (`pose_source`).
 2. The repulsive gradient was summed over every ray inside $\rho_0$: a wall seen by 60 rays pushed 60 times harder than a chair leg, and $|\nabla U_{rep}|$ reached 2700 against $|\nabla U_{att}|\approx0.25$. It is now taken from the closest point of each obstacle (section 5.1.2), with $\rho$ measured from the robot's surface and bounded below.
 3. The stop condition was $|F|<10^{-6}$, which with $F=k_{att}(q-q_{goal})$ means a fraction of a micrometre from the goal: it never triggered. At the goal $F\to0$, $\mathrm{atan2}(F_y,F_x)$ is noise and the robot kept turning (Figure 27). The controller now stops inside 4 cm of the goal and restarts only beyond 8 cm.
-4. $v=K_v|F|$ did not depend on the heading error, so the robot drove forward at full speed while pointing the wrong way, and $\omega$ was limited to $\pm5$ rad/s (the Burger does 2.84). Now $v=\min(K_v|F|,v_{max})\max(0,\cos e_\theta)$.
+4. $v=K_v|F|$ did not depend on the heading error, so the robot drove forward at full speed while pointing the wrong way, and $\omega$ was limited to $\pm5$ rad/s, far more than the robot can do. Now $v=\min(K_v|F|,v_{max})\max(0,\cos e_\theta)$.
 5. Head-on obstacles are a local minimum of a pure potential field; a tangential component (`K_tan`, 0 to disable) leads the robot around them.
 6. The gains were retuned for the corrected field: `K_att` 5 → 2, `K_rep` 2 → 0.001, `Kw` 0.5 → 1.5. `alpha` was declared but never used; it is now the low-pass factor applied to the force at every control step (0.25 at 20 Hz). See `apf_pkg/config/apf.yaml`.
 
@@ -710,7 +791,7 @@ The same bag played with `ros2 bag play` into the built nodes gives the same pic
 
 Mapping and navigation were tested in a 2D simulation (differential drive, LDS-02-like scan, odometry drift and slip): map points lie within 2.5 cm of the true walls (95th percentile; 11.3 cm before), and 15 of 15 navigation scenarios (obstacle head-on and offset, goal behind the robot, wrong initial pose, odometry not starting at zero) reach the goal within 4 cm without touching anything. The original code in the same standard scenario touches the obstacle and is still circling 1.18 m from the goal after 66 s.
 
-The launch files were then run unchanged in Gazebo (TurtleBot3 world, nine pillars), compared with Gazebo's true pose:
+The launch files were then run unchanged in Gazebo (a world with nine pillars), compared with Gazebo's true pose:
 
 | Session | What was done | Result |
 |---|---|---|
@@ -730,6 +811,117 @@ Two things to keep in mind on the robot:
 Things that are still approximations: the scan is treated as taken at its header stamp (de-skewing made registration worse on the LDS-02 data, so it is off by default), the effective wheel separation measured on the bag is 0.175 m rather than 0.160 m (only matters with `input_source:=joint_states`), and the potential field remains a local method (the tangential term gets the robot round single obstacles, not out of a dead end).
 
 The `build/`, `install/` and `log/` folders in this repository were made from the old code; run `colcon build` again before use.
+
+### 8.1.4 Running on the Yahboom MicroROS V2 (the default robot)
+
+Everything that depends on the robot is in one parameter file per robot, in `src/robot_bringup/config/`. Every launch file takes it with the `robot` argument. The default is `microros_v2`. `robot:=none` loads no file and leaves the values built into the nodes.
+
+```bash
+ros2 launch lidar_odom make_map.launch.py                 # 1. make a map
+ros2 launch robot_bringup bringup_cmd.launch.py           # 2. localisation only
+ros2 launch robot_bringup bringup.launch.py move:=false   # 3. + navigation, dry run
+```
+
+| | Yahboom MicroROS V2 |
+|---|---|
+| Wheel odometry | `/odom_raw`, best-effort, 10 Hz (`/odom` there is Yahboom's own IMU fusion) |
+| Velocity command | `geometry_msgs/Twist` |
+| LiDAR | T-mini Plus, 0.05 to 12 m |
+| Wheel radius, wheel separation | 0.03375 m, 0.1714 m (firmware constants in Yahboom's course pages) |
+| LiDAR mounting, robot radius | **placeholders** until read from the robot / measured |
+
+The wheel geometry is only read by the EKF nodes. With `input_source:=odom` it cancels out of the predicted pose (the robot's firmware already turned the encoder pulses into `/odom_raw`); it only scales the small wheel-speed term of the process noise.
+
+What changed in the nodes for this: odometry subscriptions are best-effort (a reliable subscription receives nothing from a best-effort publisher), `cmd_vel_stamped:=false` makes the controller and the path drivers publish a plain `Twist`, and `lidar_yaw` in `filter_lidar` turns the scan when the LiDAR's zero direction is not the robot's forward direction.
+
+The LiDAR mounting cannot be taken from the documentation. With the robot's own bringup running (`ros2 launch microros_v2_bringup car_base.launch.py`), run
+
+```bash
+ros2 run robot_bringup probe_robot
+```
+
+It only listens. It prints the topics, rates, the type the robot expects on `/cmd_vel`, the clock offset, the LiDAR position from TF, and the lines to paste into `microros_v2.yaml`.
+
+Tested by replaying the run recorded during the internship, re-shaped into the Yahboom topic layout (`/odom_raw` best-effort at 10 Hz, `Twist`): the ICP poses agree with the normal replay to 4 mm on average, which is the run-to-run repeatability. Also tested in Gazebo on a stand-in model of the robot (8.1.5). **Not tested on the Yahboom robot itself**, and not on ROS 2 Humble (the robot's virtual machine); the EKF noise values are still the ones tuned on the robot used during the internship.
+
+### 8.1.5 The MicroROS V2 in Gazebo
+
+Yahboom publishes no Gazebo model of this robot. `src/robot_bringup/sim/` holds a stand-in for Gazebo Harmonic (gz sim 8, with `ros_gz_sim` and `ros_gz_bridge`): a two-wheel robot with the firmware's wheel constants and the robot's ROS interface, and a 4 m x 3 m test room with five obstacles.
+
+```bash
+# terminal 1: Gazebo with the robot (gui:=false runs it without a window)
+ros2 launch robot_bringup sim_microros_v2.launch.py track_error:=0.05
+
+# terminal 2: build a map; drive with the keyboard (terminal 3), then save it
+ros2 launch lidar_odom make_map.launch.py use_sim_time:=true
+ros2 run teleop_twist_keyboard teleop_twist_keyboard --ros-args -p speed:=0.15 -p turn:=0.6
+ros2 service call /save_map std_srvs/srv/Trigger          # then copy the file to <workspace>/map.csv
+
+# terminal 2 again: localise and navigate (RViz: "2D Pose Estimate", then "2D Goal Pose")
+ros2 launch robot_bringup bringup.launch.py use_sim_time:=true
+```
+
+| Taken from the Yahboom documentation | Assumed (not in the documentation) |
+|---|---|
+| two driven wheels, diameter 67.5 mm, 0.1714 m apart | body outline (0.17 m x 0.12 m, inside 0.12 m of the wheel axis), rear castor, masses |
+| `/cmd_vel` as `Twist`, limits 1.0 m/s and 6.0 rad/s | LiDAR position: on the wheel axis, or `lidar_x:=<m>` in front of it |
+| `/odom_raw` from the wheels alone, 10 Hz, best-effort | LiDAR noise: 15 mm standard deviation |
+| `/scan` with 360 rays, 0 degrees = front, 10 Hz, 0.12 to 8 m; `/imu` at 20 Hz | odometry error: `track_error:=0.05` makes `/odom_raw` over-read every turn by 5 % (0 = perfect odometry) |
+
+`/ground_truth` is the true pose of the robot in the room; it exists in the simulation only and no node of the project reads it. It is what the numbers below are measured against.
+
+<p align="center"><img src="images/fig32-gazebo-microros-v2.png" alt="Figure 32" width="95%"></p>
+
+*Figure 32: navigation session in the simulated room (`track_error:=0.05`). Left: the map built in the mapping session (black) on the true walls (grey), the true path and the EKF estimate. Right: distance of each estimate from the true position.*
+
+Results with the default robot file and `track_error:=0.05`:
+
+| | |
+|---|---|
+| Mapping, 9.6 m tour | wheel odometry alone ends 0.54 m and 0.26 rad off; the mapping pose stays within 20 mm (6 mm on average) |
+| Saved map | covers 96 % of the room's outline; its points lie 17 mm (median) from the true surfaces, with 15 mm LiDAR noise |
+| Initial pose | robot started elsewhere and was moved first; the pose was given 36 mm and 50 mrad wrong; the first ICP results remove that error |
+| Localisation while navigating | EKF position error 6 mm on average, 18 mm at most; heading error 33 mrad at most; wheel odometry alone: up to 0.44 m |
+| Navigation | 6 of 6 goals reached, 25 to 37 mm from the true goal point (the controller stops inside 40 mm); never closer than 111 mm to a wall or obstacle |
+| ICP | no scan rejected after the initial pose was given |
+
+The same two sessions with the LiDAR of the model 45 mm in front of the wheel axis (`lidar_x:=0.045`):
+
+| Robot file | Mapping pose error | EKF position error while navigating | Distance from the true goal when stopped |
+|---|---|---|---|
+| `lidar_offset_x` read with `probe_robot` (it printed 0.0450) | 5 mm on average, 16 mm at most | 4 mm on average, 14 mm at most | 27 to 31 mm |
+| default file (`lidar_offset_x: 0.0`, wrong for this model) | 50 mm on average, 94 mm at most | 48 mm on average, 89 mm at most | 21 to 115 mm |
+
+With the wrong value everything still runs and the goals still count as reached, but the robot believes it is up to twice the mounting error away from where it is. That is the reason to run `probe_robot` on the real robot before trusting positions.
+
+What this simulation does not show: the real position of the LiDAR and the real size of the body; the real sensor noise and wheel slip; the distortion of a scan taken while the robot moves (Gazebo measures all 360 rays at the same instant, the real LiDAR needs 0.1 s for a turn); delays and lost messages of micro-ROS over Wi-Fi; ROS 2 Humble.
+
+### 8.1.6 Wheel slip at an obstacle (run on the robot, 1 January 2027)
+
+In the first run with `bringup_map.launch.py` on the robot, the robot touched an obstacle three times while turning on the spot. Each time the wheels turned 37 to 47 degrees further than the body (on open floor wheels and gyro agreed within 2 %). The filter took its heading from the wheels, ended up further from the map than the 12 cm within which a scan point is paired with a map point, and from then on repeated the odometry: it reported the goal reached about 1.7 m away from it.
+
+What was changed:
+
+| Change | File |
+|---|---|
+| The turn rate of the prediction comes from the gyro (`/imu`); the wheels give the distance. Without `/imu` the node says so and uses the wheels. `use_gyro`, `gyro_scale` (-1.0 if the IMU is mounted z down). | `ekf_node.py` (both filters) |
+| When scans have not fitted the map for 10 scans in a row, the filter searches nearby (0.75 m, 90 degrees) for a pose where they do, with the pairing distance opened to 2, 4 and 8 times 12 cm. The pose is only taken if clearly more of the scan lies on the map there, and not if two poses fit equally well. `recover: false` turns it off. | `ekf_with_mapping.py` |
+| Planner: `K_rep` 0.002, `Rho_knot` 0.35, `K_tan` 1.0, `max_rep` 1.0, the passing side is kept for 4 s. Controller: speed limited by the free distance straight ahead (`time_to_obstacle`, `stop_distance`), lower turn rate next to an obstacle. | `apf_node.py`, `apf_controller.py`, `apf.yaml` |
+| `robot_radius` 0.12 -> 0.19: the body touched while the planner still counted 7 cm of free space. Still to be measured on the robot. | `microros_v2.yaml` |
+| `/scan_transformed` (the scan in the map frame at the filter's pose) is published in every mode, reliably, so RViz shows it. | `map_loader.py` |
+| New log columns: `omega_wheel` (EKF log), `clear_near`, `clear_ahead` (APF log). | the two `logger.py` |
+
+Checked in Gazebo on the stand-in of 8.1.5 (true pose from `/ground_truth`):
+
+| Test | Before | After |
+|---|---|---|
+| Robot held against a wall while the wheels turn on, three times, about 60 degrees of odometry heading each | heading 110 degrees and position 1 m off at the end, never recovers | heading at most 1.4 degrees off, 4 mm at the end |
+| Same, gyro off and only the map search | - | heading follows the wheels during the slip, map found again within 1 to 2 s each time |
+| Initial pose clicked 25 cm and 26 degrees off, robot standing | stays about 20 cm and 24 degrees off until the robot drives | map found after about 1 s, then 3 cm and 2 degrees |
+| Four goals with an obstacle on the straight line | all reached, obstacles passed at 14 cm, closest 113 mm | all reached, obstacles passed at 22 cm, closest 116 mm (a box beside the wall), 90 s instead of 75 s |
+| Six-goal tour of 8.1.5 | all reached in 61 s, closest 116 mm | all reached in 75 s, closest 150 mm; 8 s of hesitating in the gap between the partition and the cylinder |
+
+Not covered: the simulated wheels slip either fully or not at all, the real body size is not known, and wheels that spin while the robot pushes straight against something (no rotation) are not seen by the gyro - the position is then up to 9 cm off and the scans remove it over about 10 s.
 
 ## Conclusion
 
