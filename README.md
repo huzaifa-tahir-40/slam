@@ -1,21 +1,23 @@
 ## 1.1 Introduction
 
-Localization involves making the robot know where it is in the environment. Mapping involves building geometric structure of the environment using sensors like LiDAR and RGB cameras. By the end of 8-weeks internship localization was done using Extended Kalman Filter and simultaneous Mapping was done using Iterative Closest Point algorithm. Results included the differential drive mobile robot navigating itself towards the goal position while avoiding obstacles using an Artificial Potential Field.
+Localization involves making the robot know where it is in the environment. Mapping involves building geometric structure of the environment using sensors like LiDAR and RGB cameras. In this project localization was done using Extended Kalman Filter and simultaneous Mapping was done using Iterative Closest Point algorithm. Results included the differential drive mobile robot navigating itself towards the goal position while avoiding obstacles using an Artificial Potential Field.
 
-## 2.1 Yahboom MicroROS V2
+## 2.1 Mobile Robot
 
-The Yahboom MicroROS V2 is a small two-wheel differential drive robot. Its control board runs micro-ROS, so the robot has no ROS computer of its own: the board sends its sensor data over Wi-Fi to a micro-ROS agent on a computer, and all the nodes of this project run on that computer.
+The mobile robot is a small two-wheel differential drive robot. Its control board sends the sensor data over Wi-Fi to a computer, and all the nodes of this project run on that computer.
 
 ### 2.1.1 Specifications
 
-It is a differential drive equipped with:
-
-1. 2D LiDAR (T-mini Plus)
-2. Wheel encoders
-3. IMU
-4. ESP32 based micro-ROS control board
-
-The firmware uses a wheel radius of 0.03375 m and a wheel separation of 0.1714 m. In this project the robot is limited to 0.15 m/s linear speed and 1.2 rad/s angular velocity. The control board reads the encoders, IMU and LiDAR, drives the motors, and publishes the wheel odometry on `/odom_raw`, the IMU on `/imu` and the LiDAR on `/scan`; it takes velocity commands on `/cmd_vel`.
+| | |
+|---|---|
+| Drive | differential drive, two driven wheels |
+| Wheel radius | 0.03375 m |
+| Wheel separation | 0.1714 m |
+| Speed limits used | 0.15 m/s linear, 1.2 rad/s angular |
+| 2D LiDAR | 360 degree scan at 10 Hz, range 0.05 to 12 m, on `/scan` |
+| Wheel encoders | wheel odometry at 10 Hz on `/odom_raw` |
+| IMU | angular velocity and acceleration on `/imu` |
+| Velocity command | `geometry_msgs/Twist` on `/cmd_vel` |
 
 ## 3.1 Odometry
 
@@ -692,7 +694,7 @@ ros2 launch robot_bringup start_cmd.launch.py
 ## 8.1 Debugging notes (December 2026)
 
 The filter that "was not converging", the jumping map and the unstable potential field were
-revisited four months after the internship. This section lists what was wrong, what was changed
+revisited later. This section lists what was wrong, what was changed
 and how to run the result. The equations of sections 3 to 6 are unchanged; what changed is how
 they are fed. A longer version with the original and the fixed code side by side and with
 figures is in [Debugging-Report.pdf](Debugging-Report.pdf).
@@ -739,7 +741,7 @@ else in the current directory (the original code only worked in `~/apf_ws`). Log
 1. The yaw innovation $\theta_{icp}-\hat\theta$ was not wrapped to $[-\pi,\pi)$. Near $\pm\pi$ the innovation was $2\pi$ (6.27 rad was recorded) and one update threw the state across the room.
 2. The filter ran on a 50 Hz timer and applied the correction on every tick, but ICP delivers 10 poses per second: every measurement was fused about five times. The covariance shrank as if five independent sensors had been read, and the pose being fused was up to 0.2 s old while it was compared with the current prediction. Each ICP pose is now used once, and it is carried from the scan stamp to "now" with the filter's own dead reckoning before the update.
 3. $G_kQG_k^T$ is of the order $10^{-10}$ per 20 ms step ($\Delta t\,r/2 \approx 3\cdot10^{-4}$, $Q\approx10^{-3}$). With nothing else added, $P$ collapsed, $K\to0$ and the filter repeated the odometry and could not recover from a wrong start. $Q$ only describes encoder noise; slip, tile joints and calibration are not in it. A motion-proportional term was added ($4\cdot10^{-4}\,\mathrm{m^2}$ per metre, $2\cdot10^{-4}\,\mathrm{rad^2}$ per radian) and tuned on the recorded bag until the innovations were white.
-4. `/joint_states.velocity` on the robot used during the internship is the wheel surface speed in m/s, not rad/s (in Gazebo it is rad/s). The velocity terms of $F_k$ were therefore 30 times too small on the robot, and the state was propagated with the `/odom` twist while the covariance was propagated with the joint speeds. Wheel speeds are now reconstructed from pose increments (`/odom`) or encoder position increments (`/joint_states`), which are the same in both worlds.
+4. `/joint_states.velocity` on the robot first used is the wheel surface speed in m/s, not rad/s (in Gazebo it is rad/s). The velocity terms of $F_k$ were therefore 30 times too small on the robot, and the state was propagated with the `/odom` twist while the covariance was propagated with the joint speeds. Wheel speeds are now reconstructed from pose increments (`/odom`) or encoder position increments (`/joint_states`), which are the same in both worlds.
 5. $\hat Q_W$ of section 6.2 is ordered $[L,R]$, the columns of $G_k$ are $[R,L]$; the two diagonal entries were swapped.
 6. $P=(I-KC)P$ loses symmetry and positive definiteness in floating point. Replaced by the Joseph form $P=(I-KC)P(I-KC)^T+KRK^T$ with a symmetrisation, and `inv` by `solve`.
 7. $\Delta t$ came from the node's wall clock instead of the message stamps, so timer jitter went straight into the prediction.
@@ -812,7 +814,7 @@ Things that are still approximations: the scan is treated as taken at its header
 
 The `build/`, `install/` and `log/` folders in this repository were made from the old code; run `colcon build` again before use.
 
-### 8.1.4 Running on the Yahboom MicroROS V2 (the default robot)
+### 8.1.4 Running on the mobile robot
 
 Everything that depends on the robot is in one parameter file per robot, in `src/robot_bringup/config/`. Every launch file takes it with the `robot` argument. The default is `microros_v2`. `robot:=none` loads no file and leaves the values built into the nodes.
 
@@ -822,12 +824,12 @@ ros2 launch robot_bringup bringup_cmd.launch.py           # 2. localisation only
 ros2 launch robot_bringup bringup.launch.py move:=false   # 3. + navigation, dry run
 ```
 
-| | Yahboom MicroROS V2 |
+| | Mobile robot |
 |---|---|
-| Wheel odometry | `/odom_raw`, best-effort, 10 Hz (`/odom` there is Yahboom's own IMU fusion) |
+| Wheel odometry | `/odom_raw`, best-effort, 10 Hz (`/odom` there is the robot's own IMU fusion) |
 | Velocity command | `geometry_msgs/Twist` |
 | LiDAR | T-mini Plus, 0.05 to 12 m |
-| Wheel radius, wheel separation | 0.03375 m, 0.1714 m (firmware constants in Yahboom's course pages) |
+| Wheel radius, wheel separation | 0.03375 m, 0.1714 m (firmware constants) |
 | LiDAR mounting, robot radius | **placeholders** until read from the robot / measured |
 
 The wheel geometry is only read by the EKF nodes. With `input_source:=odom` it cancels out of the predicted pose (the robot's firmware already turned the encoder pulses into `/odom_raw`); it only scales the small wheel-speed term of the process noise.
@@ -842,11 +844,11 @@ ros2 run robot_bringup probe_robot
 
 It only listens. It prints the topics, rates, the type the robot expects on `/cmd_vel`, the clock offset, the LiDAR position from TF, and the lines to paste into `microros_v2.yaml`.
 
-Tested by replaying the run recorded during the internship, re-shaped into the Yahboom topic layout (`/odom_raw` best-effort at 10 Hz, `Twist`): the ICP poses agree with the normal replay to 4 mm on average, which is the run-to-run repeatability. Also tested in Gazebo on a stand-in model of the robot (8.1.5). **Not tested on the Yahboom robot itself**, and not on ROS 2 Humble (the robot's virtual machine); the EKF noise values are still the ones tuned on the robot used during the internship.
+Tested by replaying an earlier recorded run, re-shaped into this robot's topic layout (`/odom_raw` best-effort at 10 Hz, `Twist`): the ICP poses agree with the normal replay to 4 mm on average, which is the run-to-run repeatability. Also tested in Gazebo on a stand-in model of the robot (8.1.5). **Not tested on the robot itself**, and not on ROS 2 Humble (the robot's virtual machine); the EKF noise values are still the ones tuned on the robot first used.
 
-### 8.1.5 The MicroROS V2 in Gazebo
+### 8.1.5 The mobile robot in Gazebo
 
-Yahboom publishes no Gazebo model of this robot. `src/robot_bringup/sim/` holds a stand-in for Gazebo Harmonic (gz sim 8, with `ros_gz_sim` and `ros_gz_bridge`): a two-wheel robot with the firmware's wheel constants and the robot's ROS interface, and a 4 m x 3 m test room with five obstacles.
+There is no ready-made Gazebo model of this robot. `src/robot_bringup/sim/` holds a stand-in for Gazebo Harmonic (gz sim 8, with `ros_gz_sim` and `ros_gz_bridge`): a two-wheel robot with the firmware's wheel constants and the robot's ROS interface, and a 4 m x 3 m test room with five obstacles.
 
 ```bash
 # terminal 1: Gazebo with the robot (gui:=false runs it without a window)
@@ -861,7 +863,7 @@ ros2 service call /save_map std_srvs/srv/Trigger          # then copy the file t
 ros2 launch robot_bringup bringup.launch.py use_sim_time:=true
 ```
 
-| Taken from the Yahboom documentation | Assumed (not in the documentation) |
+| Taken from the robot's documentation | Assumed (not in the documentation) |
 |---|---|
 | two driven wheels, diameter 67.5 mm, 0.1714 m apart | body outline (0.17 m x 0.12 m, inside 0.12 m of the wheel axis), rear castor, masses |
 | `/cmd_vel` as `Twist`, limits 1.0 m/s and 6.0 rad/s | LiDAR position: on the wheel axis, or `lidar_x:=<m>` in front of it |
@@ -894,7 +896,7 @@ The same two sessions with the LiDAR of the model 45 mm in front of the wheel ax
 
 With the wrong value everything still runs and the goals still count as reached, but the robot believes it is up to twice the mounting error away from where it is. That is the reason to run `probe_robot` on the real robot before trusting positions.
 
-What this simulation does not show: the real position of the LiDAR and the real size of the body; the real sensor noise and wheel slip; the distortion of a scan taken while the robot moves (Gazebo measures all 360 rays at the same instant, the real LiDAR needs 0.1 s for a turn); delays and lost messages of micro-ROS over Wi-Fi; ROS 2 Humble.
+What this simulation does not show: the real position of the LiDAR and the real size of the body; the real sensor noise and wheel slip; the distortion of a scan taken while the robot moves (Gazebo measures all 360 rays at the same instant, the real LiDAR needs 0.1 s for a turn); delays and lost messages over Wi-Fi; ROS 2 Humble.
 
 ### 8.1.6 Wheel slip at an obstacle (run on the robot, 1 January 2027)
 
@@ -925,4 +927,4 @@ Not covered: the simulated wheels slip either fully or not at all, the real body
 
 ## Conclusion
 
-During the internship I highly focused on understanding the Kalman Filter and learning ROS2. Everything implemented throughout the internship was self-learned during the internship period and then implemented. Though EKF was not properly tuned by the end of internship, ROS bag has been created to keep improving the project.
+In this project I highly focused on understanding the Kalman Filter and learning ROS2. Everything implemented was self-learned and then implemented. Though EKF was not properly tuned at first, ROS bag has been created to keep improving the project.
