@@ -4,7 +4,10 @@ CSV logger for the EKF nodes.
 One row per filter output, plain numeric columns (easy to load with numpy / MATLAB):
 
   time, stamp, x, y, yaw, P_xx, P_yy, P_tt, P_xy, P_xt, P_yt,
-  K_11 .. K_33, innov_x, innov_y, innov_yaw, nis, accepted, v_ekf, omega_ekf
+  K_11 .. K_33, innov_x, innov_y, innov_yaw, nis, accepted, v_ekf, omega_ekf, omega_wheel
+
+  omega_ekf     turn rate the filter predicts with (the gyro's while /imu arrives)
+  omega_wheel   turn rate the wheel odometry reports; the two apart = the wheels are slipping
 """
 import csv
 import datetime
@@ -40,6 +43,7 @@ class Logger(Node):
         self.accepted = float('nan')
         self.v = 0.0
         self.omega = 0.0
+        self.omega_wheel = 0.0
 
         # Subscribe to ekf to get current Pose
         self.ekf_sub = self.create_subscription(
@@ -59,7 +63,7 @@ class Logger(Node):
         self.writer.writerow(
             ['time', 'stamp', 'x', 'y', 'yaw', 'P_xx', 'P_yy', 'P_tt', 'P_xy', 'P_xt', 'P_yt']
             + [f'K_{i}{j}' for i in (1, 2, 3) for j in (1, 2, 3)]
-            + ['innov_x', 'innov_y', 'innov_yaw', 'nis', 'accepted', 'v_ekf', 'omega_ekf'])
+            + ['innov_x', 'innov_y', 'innov_yaw', 'nis', 'accepted', 'v_ekf', 'omega_ekf', 'omega_wheel'])
         self.rows = 0
         self.get_logger().info(f'Logging {pose_topic} to {filepath}')
 
@@ -71,7 +75,7 @@ class Logger(Node):
             msg.pose.pose.position.x, msg.pose.pose.position.y,
             yaw_from_quaternion(msg.pose.pose.orientation),
             cov[0, 0], cov[1, 1], cov[5, 5], cov[0, 1], cov[0, 5], cov[1, 5],
-            *self.K, *self.innovation, self.nis, self.accepted, self.v, self.omega,
+            *self.K, *self.innovation, self.nis, self.accepted, self.v, self.omega, self.omega_wheel,
         ])
         self.rows += 1
         if self.rows % 20 == 0:
@@ -91,6 +95,7 @@ class Logger(Node):
     def ekf_vel_callback(self, msg):
         self.v = msg.x
         self.omega = msg.y
+        self.omega_wheel = msg.z
 
     def destroy_node(self):
         if not self.file.closed:

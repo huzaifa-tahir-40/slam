@@ -8,7 +8,8 @@ from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 from rclpy.duration import Duration
 from nav_msgs.msg import Odometry
-from geometry_msgs.msg import TwistStamped
+from rclpy.qos import QoSProfile, QoSReliabilityPolicy
+from geometry_msgs.msg import Twist, TwistStamped
 
 
 def yaw_from_quaternion(q) -> float:
@@ -33,17 +34,26 @@ class SquareController(Node):
         self.heading_tol = math.radians(1.5)
 
         # Publishers/Subscribers 
+        # Robot specific, set by the robot file.  MicroROS V2 (robot_bringup/config/
+        # microros_v2.yaml): plain Twist on /cmd_vel (cmd_vel_stamped: false) and odometry on
+        # /odom_raw.  The values here are only the fallback when no robot file is loaded.
+        self.declare_parameter('cmd_vel_topic', '/cmd_vel')
+        self.declare_parameter('cmd_vel_stamped', True)
+        self.declare_parameter('odom_topic', '/odom')
+        self.cmd_vel_stamped = bool(self.get_parameter('cmd_vel_stamped').value)
+
         self.cmd_pub = self.create_publisher(
-            TwistStamped,
-            "/cmd_vel",
+            TwistStamped if self.cmd_vel_stamped else Twist,
+            self.get_parameter('cmd_vel_topic').value,
             10
         )
 
+        # best-effort: receives from reliable and from best-effort (micro-ROS) publishers
         self.odom_sub = self.create_subscription(
             Odometry,
-            "/odom",
+            self.get_parameter('odom_topic').value,
             self.odom_callback,
-            10
+            QoSProfile(depth=10, reliability=QoSReliabilityPolicy.BEST_EFFORT)
         )
 
         self.timer = self.create_timer(
@@ -98,13 +108,16 @@ class SquareController(Node):
 
     def publish_cmd(self, v, w):
 
-        msg = TwistStamped()
+        if self.cmd_vel_stamped:
+            msg = TwistStamped()
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = "base_link"
+            twist = msg.twist
+        else:
+            msg = twist = Twist()
 
-        msg.header.stamp = self.get_clock().now().to_msg()
-        msg.header.frame_id = "base_link"
-
-        msg.twist.linear.x = v
-        msg.twist.angular.z = w
+        twist.linear.x = float(v)
+        twist.angular.z = float(w)
 
         self.cmd_pub.publish(msg)
 

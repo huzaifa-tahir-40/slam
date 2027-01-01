@@ -20,7 +20,9 @@ class LidarFilterNode(Node):
         self.declare_parameter('mad_window', 5)
         self.declare_parameter('mad_k', 3.5)
         # smallest range standard deviation the MAD test may assume: floor + ratio * range.
-        # LDS-01/02 are specified at about +-1 cm close up and a few percent further out.
+        # The MicroROS V2's T-mini Plus is specified at about 2 cm ranging accuracy: if the
+        # filter removes good returns on that robot, 0.02 is the floor to try (the default
+        # was chosen for a LiDAR with about 1 cm).
         self.declare_parameter('mad_noise_floor', 0.01)
         self.declare_parameter('mad_noise_ratio', 0.01)
         self.declare_parameter('isolation_radius', 0.06)
@@ -29,8 +31,16 @@ class LidarFilterNode(Node):
         self.declare_parameter('use_temporal_filter', False)
         self.declare_parameter('temporal_window', 3)
         self.declare_parameter('temporal_max_disagree', 2)
+        # Yaw of the LiDAR's zero-degree ray in the robot frame [rad]: 0 when the zero ray points
+        # forward, pi when it points backwards.  MicroROS V2: 0 is expected - according to the
+        # Yahboom docs its firmware already turns the scan so that 0 deg is the front of the
+        # car; confirm with `ros2 run robot_bringup probe_robot`.  The filtered scan is
+        # published with its angles shifted by this value, so every node downstream sees a
+        # scan whose angle 0 is the robot's forward direction.
+        self.declare_parameter('lidar_yaw', 0.0)
 
         p = self.get_parameter
+        self.lidar_yaw = float(p('lidar_yaw').value)
         self.input_topic = p('input_topic').value
         self.output_topic = p('output_topic').value
         self.range_min_override = p('range_min_override').value
@@ -121,8 +131,8 @@ class LidarFilterNode(Node):
 
         out = LaserScan()
         out.header = msg.header
-        out.angle_min = msg.angle_min
-        out.angle_max = msg.angle_max
+        out.angle_min = msg.angle_min + self.lidar_yaw
+        out.angle_max = msg.angle_max + self.lidar_yaw
         out.angle_increment = msg.angle_increment
         out.time_increment = msg.time_increment
         out.scan_time = msg.scan_time
@@ -224,9 +234,10 @@ class LidarFilterNode(Node):
         """Only meaningful once a few frames have accumulated; if a ray was
         invalid in >= temporal_max_disagree of the recent frames, cut it
         even if this frame's checks passed it (guards against flicker)."""
-        # The LDS-02 does not deliver the same number of rays every revolution (226-233
-        # in the recorded bag); frames of different length cannot be compared ray by ray
-        # (np.stack would raise), so the history restarts whenever the length changes.
+        # A LiDAR may not deliver the same number of rays every revolution; frames of
+        # different length cannot be compared ray by ray (np.stack would raise), so the
+        # history restarts whenever the length changes.  (Not yet checked whether the
+        # MicroROS V2's T-mini Plus scans vary in length.)
         if self._history and self._history[-1].shape[0] != valid.shape[0]:
             self._history.clear()
         self._history.append(valid.copy())

@@ -11,7 +11,7 @@ to itself.
 Topics
 ------
   in   /scan_filtered   sensor_msgs/LaserScan
-  in   /odom            nav_msgs/Odometry
+  in   /odom_raw        nav_msgs/Odometry         (MicroROS V2 topic, parameter odom_topic)
   out  /map_points      sensor_msgs/PointCloud2   (frame "odom": the map frame is the
                                                    odometry frame at start-up)
   out  /mapping/pose    PoseWithCovarianceStamped (ICP-corrected pose used for insertion)
@@ -35,7 +35,7 @@ from std_msgs.msg import Header
 from std_srvs.srv import Trigger
 
 from lidar_odom.icp import icp_2d, build_tree
-from lidar_odom.se2 import (PoseBuffer, quaternion_from_yaw, scan_to_points, se2_apply,
+from lidar_odom.se2 import (PoseBuffer, odom_qos, quaternion_from_yaw, scan_to_points, se2_apply,
                             se2_between, se2_compose, stamp_to_sec, sweep_twist,
                             workspace_dir, wrap_angle, yaw_from_quaternion)
 
@@ -102,7 +102,7 @@ class ICP(Node):
         self.lidar_data = self.create_subscription(
             LaserScan, gp('scan_topic').value, self.scan_callback, qos_profile_sensor_data)
         self.odom_data = self.create_subscription(
-            Odometry, gp('odom_topic').value, self.odom_callback, 50)
+            Odometry, gp('odom_topic').value, self.odom_callback, odom_qos(50))
 
         self.map_pub = self.create_publisher(PointCloud2, '/map_points', 10)
         self.pose_pub = self.create_publisher(PoseWithCovarianceStamped, '/mapping/pose', 10)
@@ -217,7 +217,18 @@ class ICP(Node):
         filepath = os.path.join(self.maps_dir, filename)
 
         all_points = np.array(self.map_points_list)
-        np.savetxt(filepath, all_points, delimiter=',', header='x,y', comments='')
+        # The file is written under another name and renamed when complete, and the write is
+        # repeated when it is interrupted: the node saves on Ctrl+C, and a second Ctrl+C during
+        # the write used to leave a map file with only part of the points in it.
+        part = filepath + '.part'
+        for attempt in range(3):
+            try:
+                np.savetxt(part, all_points, delimiter=',', header='x,y', comments='')
+                os.replace(part, filepath)
+                break
+            except KeyboardInterrupt:
+                if attempt == 2:
+                    raise
         self.saved = True
         self.get_logger().info(f'Saved {len(all_points)} points to {filepath}')
         return filepath

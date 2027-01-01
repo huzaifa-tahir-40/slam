@@ -10,21 +10,32 @@ Extended Kalman Filter localisation (report section 6).
 
 Topics
 ------
-  in   /odom            nav_msgs/Odometry             input (default) + start pose
+  in   /odom_raw        nav_msgs/Odometry             input + start pose: the wheel odometry of the
+                                                      MicroROS V2 (parameter odom_topic; the
+                                                      built-in default is /odom)
   in   /joint_states    sensor_msgs/JointState        input when input_source == 'joint_states'
+                                                      (not used on the MicroROS V2)
+  in   /imu             sensor_msgs/Imu               turn rate of the robot's body (gyro z).
+                                                      Replaces the turn rate of the wheels in the
+                                                      prediction while messages arrive (use_gyro)
   in   /icp/pose        PoseWithCovarianceStamped     measurement, stamped with the scan stamp
   in   /initialpose     PoseWithCovarianceStamped     re-anchors the map -> filter restarts
   out  /ekf_pred        PoseWithCovarianceStamped
   out  /ekf_param       Float64MultiArray   [K (9, row major), innovation (3), NIS, accepted]
-  out  /ekf_vel         Vector3             (v, omega, 0) of the motion model
+  out  /ekf_vel         Vector3             (v, omega, omega_wheel): speeds of the motion model
+                                            and, for comparison, the turn rate the wheels report
 """
+import math
+from collections import deque
+
 import numpy as np
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, QoSReliabilityPolicy
 from geometry_msgs.msg import PoseWithCovarianceStamped, Vector3
-from sensor_msgs.msg import JointState
+from sensor_msgs.msg import Imu, JointState
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Float64MultiArray
 
@@ -43,17 +54,24 @@ class EKF(Node):
 
         # ---- parameters ----
         self.declare_parameter('output_topic', self.OUTPUT_TOPIC)
+        # Wheel geometry.  MicroROS V2: wheel_radius 0.03375 m (67.5 mm wheels) and
+        # wheel_separation 0.1714 m - the constants of its firmware, given to this node by
+        # robot_bringup/config/microros_v2.yaml.  The numbers here are only the fallback when
+        # no robot file is loaded.
         self.declare_parameter('wheel_radius', 0.033)          # r_R = r_L  [m]
-        # Distance between the wheels (= 2b in the report's notation, w = r (phi_R - phi_L) / 2b).
-        # 0.160 m is the TurtleBot3 Burger data-sheet value.  On the recorded lab runs the
-        # robot turned 9 % less than the encoders predict with it (effective value ~0.175 m);
-        # that only matters with input_source == 'joint_states'.
+        # Distance between the wheel centres (= 2b in the report's notation,
+        # w = r (phi_R - phi_L) / 2b).
         self.declare_parameter('wheel_separation', 0.160)
-        # 'odom'         : wheel speeds reconstructed from the pose increments of /odom
-        #                  (TurtleBot3 odometry: distance from the encoders, heading from the IMU)
-        # 'joint_states' : wheel speeds from the encoder positions in /joint_states
+        # 'odom'         : wheel speeds reconstructed from the pose increments of the odometry
+        #                  topic.  MicroROS V2: /odom_raw, which the firmware integrates from the
+        #                  wheel encoders alone (distance AND heading) at 10 Hz.  The wheel
+        #                  geometry then cancels out of the predicted pose and only scales the
+        #                  wheel-speed term G Q G^T of the process noise.
+        # 'joint_states' : wheel speeds from wheel encoder angles in /joint_states.  Not for the
+        #                  MicroROS V2: according to the Yahboom docs its /joint_states only
+        #                  holds the camera gimbal joints.
         self.declare_parameter('input_source', 'odom')
-        self.declare_parameter('odom_topic', '/odom')
+        self.declare_parameter('odom_topic', '/odom')          # MicroROS V2: /odom_raw (robot file)
         self.declare_parameter('joint_topic', '/joint_states')
         self.declare_parameter('icp_topic', '/icp/pose')
         self.declare_parameter('frame_id', 'map')
@@ -65,9 +83,12 @@ class EKF(Node):
         # wheel radius / separation calibration): variance added per metre driven / radian turned
         # / second elapsed.  Without it G Q G^T is ~1e-10 per step, P collapses, the Kalman gain
         # goes to zero and the filter simply repeats the odometry.
-        # Tuned on the recorded lab run by making the innovations white (lag-1 autocorrelation
-        # ~0): 4e-4 for the translation; for the heading 2e-5 suits the IMU heading of /odom and
-        # 4e-4 the encoder heading of /joint_states - 2e-4 is the compromise used for both.
+        # NOT yet tuned on the MicroROS V2.  The values come from recorded runs of an earlier
+        # robot, tuned by making the innovations white (lag-1 autocorrelation ~0): 4e-4 for the
+        # translation; for the heading 2e-5 suited an odometry heading taken from an IMU and
+        # 4e-4 one taken from the wheel encoders - 2e-4 is the compromise.  The heading of the
+        # MicroROS V2's /odom_raw comes from the wheel encoders, so 4e-4 is the value to try
+        # first there (slip_noise_rot in microros_v2.yaml).
         self.declare_parameter('slip_noise_trans', 4.0e-4)     # [m^2 / m]
         self.declare_parameter('slip_noise_rot', 2.0e-4)       # [rad^2 / rad]
         self.declare_parameter('slip_noise_rot_per_m', 1.0e-4)  # [rad^2 / m]
@@ -81,6 +102,21 @@ class EKF(Node):
         self.declare_parameter('gate_chi2', 16.27)
         self.declare_parameter('max_consecutive_rejects', 3)
         self.declare_parameter('compensate_latency', True)
+        # Turn rate of the prediction.  The wheel odometry reports how far the WHEELS turned:
+        # when the body is held back by an obstacle the wheels slip and the odometry heading runs
+        # away (MicroROS V2 run of 2027-01-01: 37 to 47 degrees in each of three spins against
+        # an obstacle, within 2 % of the gyro on open floor).  The gyro measures how far the
+        # BODY turned, so with use_gyro the heading increment of the prediction comes from /imu
+        # and the wheels only give the distance.  While no /imu messages arrive the node uses
+        # the wheels, as before.
+        self.declare_parameter('use_gyro', True)
+        self.declare_parameter('imu_topic', '/imu')
+        self.declare_parameter('gyro_scale', 1.0)          # -1.0 if the IMU's z axis points down
+        self.declare_parameter('gyro_timeout', 0.5)        # no /imu for this long -> wheels [s]
+        # below this rate, with standing wheels, the gyro reading counts as zero [rad/s]
+        self.declare_parameter('gyro_still_rate', 0.03)
+        # wheels and gyro further apart than this within about a second = wheel slip [rad]
+        self.declare_parameter('slip_warn_angle', 0.15)
 
         gp = self.get_parameter
         self.rR = self.rL = float(gp('wheel_radius').value)
@@ -102,6 +138,31 @@ class EKF(Node):
         self.gate_chi2 = float(gp('gate_chi2').value)
         self.max_rejects = int(gp('max_consecutive_rejects').value)
         self.compensate_latency = bool(gp('compensate_latency').value)
+        self.use_gyro = bool(gp('use_gyro').value)
+        self.gyro_scale = float(gp('gyro_scale').value)
+        self.gyro_timeout = float(gp('gyro_timeout').value)
+        self.gyro_still_rate = float(gp('gyro_still_rate').value)
+        self.slip_warn_angle = float(gp('slip_warn_angle').value)
+
+        # ---- gyro ----
+        self.gyro_buf = deque()             # (time, integrated angle) of the last seconds
+        self.gyro_angle = 0.0               # integral of the bias-free turn rate [rad]
+        self.gyro_rate = 0.0                # latest bias-free turn rate [rad/s]
+        self.gyro_bias = 0.0
+        self.gyro_bias_known = False
+        self.gyro_bias_samples = []
+        self.gyro_prev_time = None          # time of the previous /imu message
+        self.gyro_rx = None                 # node clock when the last /imu message arrived
+        self.gyro_bad_stamps = 0
+        self.gyro_use_rx = False            # True: /imu stamps are unusable, use the arrival time
+        self.gyro_ref = None                # gyro angle at the previous prediction step
+        self.gyro_active = False
+        self.gyro_missing_warned = False
+        self.first_step_time = None
+        self.still_time = 0.0               # for how long the wheels have not moved [s]
+        self.slip_acc = 0.0                 # wheels minus gyro, leaky sum over about a second [rad]
+        self.extra_q_xy = 0.0
+        self.omega_wheel = 0.0              # turn rate the wheels report [rad/s]
 
         # ---- filter state ----
         self.f_est = np.zeros(3)            # [x, y, theta]
@@ -114,8 +175,8 @@ class EKF(Node):
         self.v = 0.0
         self.omega = 0.0
 
-        self.odom_pose = None               # latest /odom pose
-        self.prev_odom = None               # (stamp, pose) of the previous /odom message
+        self.odom_pose = None               # latest odometry pose (MicroROS V2: /odom_raw)
+        self.prev_odom = None               # (stamp, pose) of the previous odometry message
         self.prev_joint = None              # (stamp, pos_L, pos_R) of the previous /joint_states
         # the filter's own dead reckoning, used to carry a (late) ICP pose to "now"
         self.dr_pose = (0.0, 0.0, 0.0)
@@ -129,9 +190,19 @@ class EKF(Node):
         self.last_icp_stamp = None
 
         # ---- pub/sub ----
-        self.odom_sub = self.create_subscription(Odometry, gp('odom_topic').value, self.odom_callback, 50)
+        # Best-effort, because the MicroROS V2 firmware publishes /odom_raw best-effort: a
+        # reliable subscription would receive nothing from it.  (A best-effort subscription
+        # still receives from reliable publishers such as a bag replay.)
+        self.odom_sub = self.create_subscription(
+            Odometry, gp('odom_topic').value, self.odom_callback,
+            QoSProfile(depth=50, reliability=QoSReliabilityPolicy.BEST_EFFORT))
         self.joint_sub = self.create_subscription(
             JointState, gp('joint_topic').value, self.joints_callback, 50)
+        if self.use_gyro:
+            # best-effort like the odometry: the MicroROS V2 publishes /imu best-effort (20 Hz)
+            self.imu_sub = self.create_subscription(
+                Imu, gp('imu_topic').value, self.imu_callback,
+                QoSProfile(depth=50, reliability=QoSReliabilityPolicy.BEST_EFFORT))
         self.init_pose_sub = self.create_subscription(
             PoseWithCovarianceStamped, '/initialpose', self.init_pose_callback, 10)
 
@@ -143,6 +214,7 @@ class EKF(Node):
 
         self.get_logger().info(
             f"{self.get_name()} started (input_source={self.input_source}, wheel_separation={self.b} m, "
+            f"turn rate from {'the gyro on ' + gp('imu_topic').value if self.use_gyro else 'the wheels'}, "
             f"output {gp('output_topic').value}).")
 
     def setup_measurement(self):
@@ -188,10 +260,7 @@ class EKF(Node):
                     # (b is the wheel separation, as in ekf_prediction below)
                     d = se2_between(self.prev_odom[1], pose)
                     ds = np.hypot(d[0], d[1]) * (1.0 if d[0] >= 0.0 else -1.0)
-                    v, w = ds / dt, d[2] / dt
-                    self.phi_R = (v + 0.5 * self.b * w) / self.rR
-                    self.phi_L = (v - 0.5 * self.b * w) / self.rL
-                    self.step(dt, stamp)
+                    self.advance(ds / dt, d[2] / dt, dt, stamp)
             self.prev_odom = (stamp, pose)
 
     def joints_callback(self, msg):
@@ -211,12 +280,133 @@ class EKF(Node):
             dt = stamp - self.prev_joint[0]
             if 0.0 < dt < 1.0:
                 # Wheel speed from the encoder POSITION (always rad).  The `velocity` field is
-                # not used: turtlebot3_node fills it with the wheel rim speed in m/s on the real
-                # robot while Gazebo publishes rad/s, a factor 1/r = 30 apart.
-                self.phi_L = (pos_L - self.prev_joint[1]) / dt
-                self.phi_R = (pos_R - self.prev_joint[2]) / dt
-                self.step(dt, stamp)
+                # not used: drivers do not agree on its unit (rim speed in m/s or joint speed
+                # in rad/s, a factor 1/r apart).  The MicroROS V2 never comes here: it runs
+                # with input_source == 'odom'.
+                phi_L = (pos_L - self.prev_joint[1]) / dt
+                phi_R = (pos_R - self.prev_joint[2]) / dt
+                self.advance((phi_R * self.rR + phi_L * self.rL) / 2.0,
+                             (phi_R * self.rR - phi_L * self.rL) / self.b, dt, stamp)
         self.prev_joint = (stamp, pos_L, pos_R)
+
+    def _now(self):
+        return self.get_clock().now().nanoseconds * 1e-9
+
+    def imu_callback(self, msg):
+        """Integrate the gyro's z rate into an angle; learn its bias while the robot stands."""
+        wz = self.gyro_scale * msg.angular_velocity.z
+        if not math.isfinite(wz):
+            return
+        now = self._now()
+        t = now if self.gyro_use_rx else stamp_to_sec(msg.header.stamp)
+
+        # Bias: the mean of one quiet second while the wheels stand.  A robot that is carried
+        # or turned by hand does not give a quiet second (the rate varies, or is large).
+        if self.still_time > 1.0:
+            self.gyro_bias_samples.append(wz)
+            if len(self.gyro_bias_samples) >= 20:
+                s = np.asarray(self.gyro_bias_samples)
+                self.gyro_bias_samples = []
+                if float(s.std()) < 0.01 and abs(float(s.mean())) < 0.1:
+                    if self.gyro_bias_known:
+                        self.gyro_bias += 0.3 * (float(s.mean()) - self.gyro_bias)
+                    else:
+                        self.gyro_bias = float(s.mean())
+                        self.gyro_bias_known = True
+        else:
+            self.gyro_bias_samples = []
+
+        rate = wz - self.gyro_bias
+        if self.gyro_prev_time is not None:
+            dt = t - self.gyro_prev_time
+            if dt <= 0.0:
+                # stamps that do not advance (a driver that leaves them empty): after a few of
+                # them fall back to the time of arrival
+                self.gyro_bad_stamps += 1
+                if self.gyro_bad_stamps >= 5 and not self.gyro_use_rx:
+                    self.gyro_use_rx = True
+                    self.gyro_buf.clear()
+                    self.gyro_ref = None
+                    self.gyro_prev_time = now
+                    self.get_logger().warn('The stamps of /imu do not advance: using the arrival time.')
+                return
+            self.gyro_bad_stamps = 0
+            if dt < 0.5:
+                self.gyro_angle += 0.5 * (rate + self.gyro_rate) * dt       # trapezoid
+            else:
+                # a gap: what the robot did meanwhile is unknown to the gyro
+                self.gyro_buf.clear()
+                self.gyro_ref = None
+        self.gyro_rate = rate
+        self.gyro_prev_time = t
+        self.gyro_rx = now
+        self.gyro_buf.append((t, self.gyro_angle))
+        while self.gyro_buf and t - self.gyro_buf[0][0] > 3.0:
+            self.gyro_buf.popleft()
+
+    def gyro_angle_at(self, t):
+        """Integrated gyro angle at time t (robot clock), or None when the gyro cannot be used."""
+        if not self.gyro_buf or self.gyro_rx is None or self._now() - self.gyro_rx > self.gyro_timeout:
+            return None
+        t0, t1 = self.gyro_buf[0][0], self.gyro_buf[-1][0]
+        if self.gyro_use_rx or not (t0 - 0.5 <= t <= t1 + 0.5):
+            return self.gyro_angle          # the two clocks cannot be compared: newest value
+        if t >= t1:
+            return self.gyro_angle + self.gyro_rate * min(t - t1, 0.1)
+        for i in range(len(self.gyro_buf) - 1, 0, -1):
+            ta, aa = self.gyro_buf[i - 1]
+            if ta <= t:
+                tb, ab = self.gyro_buf[i]
+                return aa + (ab - aa) * ((t - ta) / (tb - ta) if tb > ta else 0.0)
+        return self.gyro_buf[0][1]
+
+    def advance(self, v, w_wheel, dt, stamp):
+        """
+        One prediction step.  v and w_wheel are the body speeds the wheels report over the
+        last dt; the turn rate is replaced by the gyro's whenever the gyro can be used.
+        """
+        self.omega_wheel = float(w_wheel)
+        moving = abs(v) > 1e-3 or abs(w_wheel) > 1e-2
+        self.still_time = 0.0 if moving else self.still_time + dt
+        if self.first_step_time is None:
+            self.first_step_time = stamp
+
+        w = w_wheel
+        self.extra_q_xy = 0.0
+        angle = self.gyro_angle_at(stamp) if self.use_gyro else None
+        if angle is not None and self.gyro_ref is not None:
+            w = (angle - self.gyro_ref) / dt
+            if not moving and abs(w) < self.gyro_still_rate:
+                w = 0.0                     # standing: do not integrate gyro noise into the heading
+            # Wheels against gyro.  Single steps differ because the two are sampled at
+            # different instants; a difference that persists for about a second is slip.
+            self.slip_acc = self.slip_acc * math.exp(-dt) + (w_wheel - w) * dt
+            if abs(self.slip_acc) > self.slip_warn_angle:
+                self.get_logger().warn(
+                    f'Wheels and gyro disagree by {math.degrees(self.slip_acc):+.0f} deg within about a '
+                    f'second: the wheels are slipping (robot held by an obstacle?). The heading '
+                    f'follows the gyro.', throttle_duration_sec=2.0)
+                # wheels that slip do not measure the distance well either
+                self.extra_q_xy = (0.5 * self.b * (w_wheel - w) * dt) ** 2
+            if not self.gyro_active:
+                self.gyro_active = True
+                self.get_logger().info('Turn rate of the prediction: gyro.')
+        else:
+            if self.gyro_active and angle is None:
+                self.gyro_active = False
+                self.get_logger().warn('No /imu messages any more: turn rate from the wheels.')
+            if (self.use_gyro and angle is None and not self.gyro_active
+                    and not self.gyro_missing_warned and stamp - self.first_step_time > 5.0):
+                self.gyro_missing_warned = True
+                self.get_logger().warn(
+                    f"No messages on {self.get_parameter('imu_topic').value}: the turn rate comes from "
+                    f"the wheel odometry, so wheel slip goes unnoticed.")
+            self.slip_acc = 0.0
+        self.gyro_ref = angle
+
+        self.phi_R = (v + 0.5 * self.b * w) / self.rR
+        self.phi_L = (v - 0.5 * self.b * w) / self.rL
+        self.step(dt, stamp)
 
     def init_pose_callback(self, msg):
         # /initialpose re-anchors the map so that, at this instant, map frame == odom frame
@@ -260,7 +450,7 @@ class EKF(Node):
 
         # odometry error not captured by the wheel-speed noise: grows with the motion itself
         ds, dth = abs(self.v) * dt, abs(self.omega) * dt
-        q_xy = self.slip_trans * ds + self.floor_xy * dt
+        q_xy = self.slip_trans * ds + self.floor_xy * dt + self.extra_q_xy
         q_th = self.slip_rot * dth + self.slip_rot_per_m * ds + self.floor_theta * dt
         Q_slip = np.diag([q_xy, q_xy, q_th])
 
@@ -397,7 +587,7 @@ class EKF(Node):
         msg = Vector3()
         msg.x = float(self.v)
         msg.y = float(self.omega)
-        msg.z = 0.0
+        msg.z = float(self.omega_wheel)
         self.ekf_vel_pub.publish(msg)
 
 

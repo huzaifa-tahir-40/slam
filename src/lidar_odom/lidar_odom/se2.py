@@ -145,9 +145,10 @@ class PoseBuffer:
 def sweep_twist(odom_buf: 'PoseBuffer', msg, fallback=None):
     """
     Mean (v, omega) of the robot while the scan `msg` was being swept, taken from
-    the odometry poses at the start and at the end of the sweep.  (The twist
-    field of /odom on the real TurtleBot3 is a noisy finite difference, so it is
-    only used as a fallback.)  Returns None for instantaneous (simulated) scans.
+    the odometry poses at the start and at the end of the sweep (on the MicroROS V2:
+    interpolated /odom_raw poses).  The twist field of the odometry message is only
+    used as a fallback, because on some robots it is a noisy finite difference.
+    Returns None for instantaneous (simulated) scans.
     """
     sweep = len(msg.ranges) * msg.time_increment
     if sweep <= 0.0:
@@ -162,6 +163,23 @@ def sweep_twist(odom_buf: 'PoseBuffer', msg, fallback=None):
 
 
 # --------------------------------------------------------------------------
+# QoS
+# --------------------------------------------------------------------------
+
+def odom_qos(depth: int = 50):
+    """
+    QoS for odometry subscriptions.
+
+    The MicroROS V2 firmware publishes /odom_raw best-effort (10 Hz).  A reliable subscription
+    - the rclpy default - silently receives nothing from a best-effort publisher, so the
+    odometry subscriptions are best-effort.  They still receive from reliable publishers
+    (bag replay, simulation).
+    """
+    from rclpy.qos import QoSProfile, QoSReliabilityPolicy
+    return QoSProfile(depth=depth, reliability=QoSReliabilityPolicy.BEST_EFFORT)
+
+
+# --------------------------------------------------------------------------
 # LaserScan -> points
 # --------------------------------------------------------------------------
 
@@ -170,19 +188,21 @@ def scan_to_points(msg, lidar_offset_x: float = 0.0, deskew_twist=None,
     """
     Convert a LaserScan to an (N, 2) array of points in the robot (base) frame.
 
-    lidar_offset_x : x position of the LiDAR in the base frame (TurtleBot3
-                     Burger: -0.032 m).  Ignoring it makes the estimated pose
-                     trace a 3 cm circle whenever the robot turns on the spot.
+    lidar_offset_x : x position of the LiDAR in the base frame [m], + = in front
+                     of the wheel axis.  MicroROS V2: read it from the robot's TF
+                     tree with probe_robot and put it into microros_v2.yaml.
+                     Ignoring an offset d makes the estimated pose trace a circle
+                     of radius d whenever the robot turns on the spot.
     deskew_twist   : optional (v, omega) of the robot during the sweep.  The rays
                      of one scan are not taken at the same instant; with this
                      argument ray i is assumed to be taken i * time_increment
                      after the header stamp (the sensor_msgs/LaserScan
                      convention) and is moved back to where the robot was at
                      the header stamp.  Off by default in the nodes: on the
-                     recorded LDS-02 run it did not improve the registration
-                     (rmse 0.022 m without, 0.023 m with), the ld08 driver
-                     does not seem to follow that convention.  Simulated scans
-                     have time_increment == 0 and are never touched.
+                     earlier recordings it did not improve the registration
+                     (rmse 0.022 m without, 0.023 m with).  Not yet evaluated on
+                     the MicroROS V2's T-mini Plus.  Scans with
+                     time_increment == 0 (simulation) are never touched.
     """
     ranges = np.asarray(msg.ranges, dtype=np.float64)
     n = ranges.shape[0]

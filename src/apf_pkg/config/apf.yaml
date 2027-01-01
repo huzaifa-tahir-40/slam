@@ -11,12 +11,17 @@ apf_node:
     ekf_topic: /ekf_pred
     K_att: 2.0              # attractive gain (zeta)
     d_goal: 0.15            # d: quadratic field inside, conic outside [m]  -> |U_att| <= d*K_att = 0.3
-    K_rep: 0.001            # repulsive gain (eta)
-    Rho_knot: 0.30          # rho_0: region of influence, measured from the robot's surface [m]
-    K_tan: 0.6              # tangential term that leads the robot around a head-on obstacle (0 = pure APF)
-    robot_radius: 0.105     # TurtleBot3 Burger
+    # Retuned after the MicroROS V2 run of 2027-01-01, in which the robot reached obstacles at
+    # full speed, touched them and bounced back and forth in front of them (K_rep 0.001,
+    # Rho_knot 0.30, K_tan 0.6, max_rep 3.0).  Now the repulsion is 12 % of the attraction
+    # 25 cm from the body, 36 % at 20 cm and equal to it at 15.5 cm.
+    K_rep: 0.002            # repulsive gain (eta)
+    Rho_knot: 0.35          # rho_0: region of influence, measured from the robot's surface [m]
+    K_tan: 1.0              # tangential term that leads the robot around a head-on obstacle (0 = pure APF)
+    side_hold: 4.0          # keep the passing side this long after the way is free again [s]
+    robot_radius: 0.105     # fallback; on the MicroROS V2 the value of microros_v2.yaml replaces it
     rho_min: 0.02           # rho is never taken smaller than this (1/rho^3 stays finite)
-    max_rep: 3.0            # bound on the repulsive gradient
+    max_rep: 1.0            # bound on the repulsive gradient (about 3 x the attraction)
 
 apf_controller:
   ros__parameters:
@@ -29,6 +34,11 @@ apf_controller:
     w_max: 1.5              # [rad/s]
     goal_tolerance: 0.04    # stop inside this distance to the goal [m]
     resume_tolerance: 0.08  # start again only beyond this distance [m]
+    # speed limit before obstacles, from the free space the planner reports (/apf_clearance)
+    time_to_obstacle: 1.5   # never faster than would reach the obstacle straight ahead in this time [s]
+    stop_distance: 0.03     # no forward motion with less free space ahead than this [m]
+    slow_turn_distance: 0.15  # closer to an obstacle than this: lower turn rate limit [m]
+    min_turn_fraction: 0.4    # ... down to this part of w_max at contact
     move: True              # False: dry run, nothing is sent to /cmd_vel
 
 apf_logger:

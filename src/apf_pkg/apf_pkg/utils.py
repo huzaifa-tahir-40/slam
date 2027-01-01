@@ -19,6 +19,24 @@ def stamp_to_sec(stamp) -> float:
     return stamp.sec + stamp.nanosec * 1e-9
 
 
+def odom_qos(depth: int = 50):
+    """
+    QoS for odometry subscriptions.
+
+    The MicroROS V2 firmware publishes /odom_raw best-effort (10 Hz).  A reliable subscription
+    - the rclpy default - silently receives nothing from a best-effort publisher, so the
+    odometry subscriptions are best-effort.  They still receive from reliable publishers
+    (bag replay, simulation).
+    """
+    from rclpy.qos import QoSProfile, QoSReliabilityPolicy
+    return QoSProfile(depth=depth, reliability=QoSReliabilityPolicy.BEST_EFFORT)
+
+
+def cmd_vel_twist(msg):
+    """The Twist of a /cmd_vel message, whether it is a Twist or a TwistStamped."""
+    return msg.twist if hasattr(msg, 'twist') else msg
+
+
 def _walk_up(start):
     d = os.path.abspath(start)
     while True:
@@ -82,7 +100,7 @@ class PoseSource:
             self.sub = node.create_subscription(PoseWithCovarianceStamped, topic, self._callback, 20)
         else:
             topic = node.get_parameter('odom_topic').value
-            self.sub = node.create_subscription(Odometry, topic, self._callback, 20)
+            self.sub = node.create_subscription(Odometry, topic, self._callback, odom_qos(20))
         node.get_logger().info(f"Robot pose is taken from {topic} (pose_source={self.source}).")
 
     def _callback(self, msg):

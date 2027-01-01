@@ -29,11 +29,21 @@ points.  The pose ICP returned was then relative to the *moved* map but applied
 to the *original* one, so the map flipped between two positions on every scan
 and dragged ICP (and the EKF) with it.
 
+  the scan, drawn where the localisation says the robot is (eq. 4.2):
+
+              p_map = t + R p_scan                   (t, R) = pose on `pose_topic`
+              -> /scan_transformed  (frame "map")
+
+          It lies on /map_reference while the pose is right, and beside it when
+          the localisation is off - the quickest check in RViz.  Published in
+          both update modes.  (Until January 2027 it was only published with
+          update_mode "scan", so with the default mode the topic stayed empty.)
+
 update_mode
 -----------
   "map"   (default) move the map onto the scan, as described above.
-  "scan"  leave the map where it is and publish the scan transformed into the
-          map frame instead (eq. 4.2):  p_map = t + R p_scan  -> /scan_transformed
+  "scan"  leave the map where it is: /map_pointcloud is then the map in its own
+          frame and is not moved.
 """
 import math
 import os
@@ -51,7 +61,7 @@ from std_msgs.msg import Header
 from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
 from nav_msgs.msg import Odometry
 
-from lidar_odom.se2 import (PoseBuffer, load_map_csv, scan_to_points, se2_apply, se2_between,
+from lidar_odom.se2 import (PoseBuffer, load_map_csv, odom_qos, scan_to_points, se2_apply, se2_between,
                             se2_compose, se2_inverse, stamp_to_sec, workspace_dir, wrap_angle,
                             yaw_from_quaternion)
 
@@ -112,17 +122,22 @@ class MapLoaderNode(Node):
         self.init_received = False
 
         self.odom_buf = PoseBuffer(max_age=5.0)
-        self.scans = deque(maxlen=20)                 # recent scans, for update_mode == 'scan'
+        self.pose_buf = PoseBuffer(max_age=5.0)       # map-frame poses, for /scan_transformed
+        self.scans = deque(maxlen=20)                 # recent scans, for /scan_transformed
+        self.last_scan_shown = None                   # stamp of the last scan published there
         self.n_updates = 0
 
         latched = QoSProfile(depth=1, reliability=QoSReliabilityPolicy.RELIABLE,
                              durability=QoSDurabilityPolicy.TRANSIENT_LOCAL)
         self.ref_pub = self.create_publisher(PointCloud2, '/map_reference', latched)
         self.pub = self.create_publisher(PointCloud2, '/map_pointcloud', latched)
-        self.scan_pub = self.create_publisher(PointCloud2, '/scan_transformed', qos_profile_sensor_data)
+        # reliable: RViz subscribes reliably by default and would receive nothing from a
+        # best-effort publisher (a best-effort subscriber still receives from this one)
+        self.scan_pub = self.create_publisher(
+            PointCloud2, '/scan_transformed', QoSProfile(depth=5, reliability=QoSReliabilityPolicy.RELIABLE))
 
         self.odom_sub = self.create_subscription(
-            Odometry, gp('odom_topic').value, self.odom_callback, 50)
+            Odometry, gp('odom_topic').value, self.odom_callback, odom_qos(50))
         self.init_pose = self.create_subscription(
             PoseWithCovarianceStamped, '/initialpose', self.init_pose_callback, 10)
         self.pose_sub = self.create_subscription(
@@ -178,6 +193,7 @@ class MapLoaderNode(Node):
         self.published_correction = None
         self.n_updates = 0
         self.anchored = True
+        self.pose_buf.clear()                     # poses of the old anchoring do not apply any more
 
         self.publish_reference()
         self.publish_display(force=True)
@@ -223,27 +239,49 @@ class MapLoaderNode(Node):
 
         if self.update_mode == 'map':
             self.publish_display()
-        else:
-            self.publish_transformed_scan(stamp, pose)
+        self.pose_buf.add(stamp, *pose)
+        self.publish_transformed_scan()
 
     def scan_callback(self, msg):
-        if self.update_mode == 'scan':
-            self.scans.append(msg)
+        self.scans.append(msg)
 
     # ------------------------------------------------------------------
-    def publish_transformed_scan(self, stamp, pose):
-        """update_mode 'scan': p_map = t + R p_scan (eq. 4.2) for the scan the pose belongs to."""
-        best = None
-        for scan in self.scans:
-            d = abs(stamp_to_sec(scan.header.stamp) - stamp)
-            if best is None or d < best[0]:
-                best = (d, scan)
-        if best is None or best[0] > 0.06:
+    def publish_transformed_scan(self):
+        """
+        The newest scan in the map frame, p_map = t + R p_scan (eq. 4.2), with (t, R) the
+        map-frame pose at the stamp of that scan.
+        """
+        latest = self.pose_buf.latest()
+        if latest is None or not self.scans:
             return
-        pts = scan_to_points(best[1], self.lidar_offset_x)      # base frame
+        t_pose = latest[0]
+        scan, pose = None, None
+        t_newest = stamp_to_sec(self.scans[-1].header.stamp)
+        if abs(t_newest - t_pose) > 1.0:
+            # scan and pose are stamped by clocks that cannot be compared: newest with newest
+            scan, pose = self.scans[-1], latest[1]
+        else:
+            # the newest scan the pose is already known for (poses arrive ahead of the scans)
+            for candidate in reversed(self.scans):
+                if stamp_to_sec(candidate.header.stamp) <= t_pose + 0.02:
+                    scan = candidate
+                    break
+            if scan is None:
+                return
+            pose = self.pose_buf.lookup(stamp_to_sec(scan.header.stamp), tolerance=0.1)
+            if pose is None:
+                return
+        t_scan = stamp_to_sec(scan.header.stamp)
+        if self.last_scan_shown is not None and 0.0 <= self.last_scan_shown - t_scan < 1.0:
+            return                                              # already published
+        self.last_scan_shown = t_scan
+
+        pts = scan_to_points(scan, self.lidar_offset_x)         # base frame
+        if len(pts) == 0:
+            return
         pts = se2_apply(pose, pts)                              # map frame
         header = Header()
-        header.stamp = best[1].header.stamp
+        header.stamp = scan.header.stamp
         header.frame_id = self.map_frame
         xyz = np.column_stack([pts, np.zeros(len(pts))]).astype(np.float32)
         self.scan_pub.publish(point_cloud2.create_cloud_xyz32(header, xyz))

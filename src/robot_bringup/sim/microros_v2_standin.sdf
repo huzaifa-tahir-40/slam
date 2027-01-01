@@ -1,0 +1,222 @@
+<?xml version="1.0"?>
+<!--
+  Stand-in for the Yahboom MicroROS V2 car in Gazebo (gz sim 8, "Harmonic").
+
+  Yahboom publishes no Gazebo model of this robot.  This model reproduces what the nodes of
+  this project see of it:
+
+    from the Yahboom documentation
+      two driven wheels, diameter 67.5 mm, 0.1714 m apart (the firmware constants)
+      /cmd_vel    geometry_msgs/Twist, limited to 1.0 m/s and 6.0 rad/s
+      /odom_raw   wheel odometry from the encoders alone, 10 Hz, child frame base_footprint
+      /scan       360 rays, 1 degree apart, 0 degrees = front of the robot, 10 Hz, 0.12 - 8 m
+      /imu        20 Hz
+      no wheel angles on /joint_states
+
+    NOT in the documentation - assumed here
+      the outline of the body (a 0.17 x 0.12 m box, everything inside 0.12 m of the wheel axis)
+      where the LiDAR sits: @LIDAR_X@ m in front of the wheel axis (launch argument lidar_x)
+      the rear castor, masses, friction, and the LiDAR noise (sigma 15 mm)
+
+  The wheels stand @WHEEL_Y@ m left and right of the centre line.  The firmware part (the
+  DiffDrive plugin below) always computes the odometry with 0.1714 m, so the launch argument
+  track_error makes the odometry wrong in turns, like a robot that is not perfectly calibrated.
+
+  The launch file fills in the marks between "at" signs and spawns the model:
+      ros2 launch robot_bringup sim_microros_v2.launch.py
+-->
+<sdf version="1.9">
+  <model name="microros_v2">
+    <!-- model origin = base_footprint: on the floor, midway between the two wheels -->
+
+    <link name="base_link">
+      <inertial>
+        <pose>-0.025 0 0.035 0 0 0</pose>
+        <mass>0.80</mass>
+        <inertia>
+          <ixx>0.00120</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>0.00217</iyy><iyz>0</iyz>
+          <izz>0.00289</izz>
+        </inertia>
+      </inertial>
+
+      <collision name="chassis_collision">
+        <pose>-0.015 0 0.0475 0 0 0</pose>
+        <geometry><box><size>0.17 0.12 0.055</size></box></geometry>
+      </collision>
+      <visual name="chassis_visual">
+        <pose>-0.015 0 0.0475 0 0 0</pose>
+        <geometry><box><size>0.17 0.12 0.055</size></box></geometry>
+        <material><ambient>0.1 0.3 0.7 1</ambient><diffuse>0.1 0.3 0.7 1</diffuse></material>
+      </visual>
+
+      <!-- rear castor: a ball without friction -->
+      <collision name="castor_collision">
+        <pose>-0.085 0 0.012 0 0 0</pose>
+        <geometry><sphere><radius>0.012</radius></sphere></geometry>
+        <surface>
+          <friction><ode><mu>0.0</mu><mu2>0.0</mu2></ode></friction>
+        </surface>
+      </collision>
+      <visual name="castor_visual">
+        <pose>-0.085 0 0.012 0 0 0</pose>
+        <geometry><sphere><radius>0.012</radius></sphere></geometry>
+        <material><ambient>0.2 0.2 0.2 1</ambient><diffuse>0.2 0.2 0.2 1</diffuse></material>
+      </visual>
+
+      <visual name="lidar_visual">
+        <pose>@LIDAR_X@ 0 0.090 0 0 0</pose>
+        <geometry><cylinder><radius>0.025</radius><length>0.030</length></cylinder></geometry>
+        <material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse></material>
+      </visual>
+
+      <sensor name="imu" type="imu">
+        <always_on>true</always_on>
+        <update_rate>20</update_rate>
+        <topic>imu</topic>
+        <gz_frame_id>imu_frame</gz_frame_id>
+        <imu>
+          <angular_velocity>
+            <x><noise type="gaussian"><mean>0.0</mean><stddev>2e-3</stddev></noise></x>
+            <y><noise type="gaussian"><mean>0.0</mean><stddev>2e-3</stddev></noise></y>
+            <z><noise type="gaussian"><mean>0.0</mean><stddev>2e-3</stddev></noise></z>
+          </angular_velocity>
+          <linear_acceleration>
+            <x><noise type="gaussian"><mean>0.0</mean><stddev>2e-2</stddev></noise></x>
+            <y><noise type="gaussian"><mean>0.0</mean><stddev>2e-2</stddev></noise></y>
+            <z><noise type="gaussian"><mean>0.0</mean><stddev>2e-2</stddev></noise></z>
+          </linear_acceleration>
+        </imu>
+      </sensor>
+
+      <!-- T-mini Plus as the firmware publishes it: 360 rays from -180 to +179 degrees,
+           0 degrees = front of the robot, counter-clockwise -->
+      <sensor name="tmini_plus" type="gpu_lidar">
+        <always_on>true</always_on>
+        <visualize>true</visualize>
+        <pose>@LIDAR_X@ 0 0.090 0 0 0</pose>
+        <update_rate>10</update_rate>
+        <topic>scan</topic>
+        <gz_frame_id>laser_frame</gz_frame_id>
+        <lidar>
+          <scan>
+            <horizontal>
+              <samples>360</samples>
+              <resolution>1.0</resolution>
+              <min_angle>-3.14159265</min_angle>
+              <max_angle>3.12413936</max_angle>
+            </horizontal>
+          </scan>
+          <range>
+            <min>0.12</min>
+            <max>8.0</max>
+            <resolution>0.001</resolution>
+          </range>
+          <noise>
+            <type>gaussian</type>
+            <mean>0.0</mean>
+            <stddev>0.015</stddev>
+          </noise>
+        </lidar>
+      </sensor>
+    </link>
+
+    <link name="left_wheel">
+      <pose>0 @WHEEL_Y@ 0.03375 -1.5707963 0 0</pose>
+      <inertial>
+        <mass>0.05</mass>
+        <inertia>
+          <ixx>1.68e-5</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>1.68e-5</iyy><iyz>0</iyz>
+          <izz>2.85e-5</izz>
+        </inertia>
+      </inertial>
+      <!-- a ball of the wheel's radius: it touches the floor in the middle of the tyre, so the
+           robot turns about the wheel separation set by the wheel position and not about an edge
+           of a wide cylinder -->
+      <collision name="collision">
+        <geometry><sphere><radius>0.03375</radius></sphere></geometry>
+        <surface>
+          <friction><ode><mu>1.0</mu><mu2>1.0</mu2></ode></friction>
+        </surface>
+      </collision>
+      <visual name="visual">
+        <geometry><cylinder><radius>0.03375</radius><length>0.025</length></cylinder></geometry>
+        <material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.1 0.1 0.1 1</diffuse></material>
+      </visual>
+    </link>
+
+    <link name="right_wheel">
+      <pose>0 -@WHEEL_Y@ 0.03375 -1.5707963 0 0</pose>
+      <inertial>
+        <mass>0.05</mass>
+        <inertia>
+          <ixx>1.68e-5</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>1.68e-5</iyy><iyz>0</iyz>
+          <izz>2.85e-5</izz>
+        </inertia>
+      </inertial>
+      <!-- a ball of the wheel's radius: it touches the floor in the middle of the tyre, so the
+           robot turns about the wheel separation set by the wheel position and not about an edge
+           of a wide cylinder -->
+      <collision name="collision">
+        <geometry><sphere><radius>0.03375</radius></sphere></geometry>
+        <surface>
+          <friction><ode><mu>1.0</mu><mu2>1.0</mu2></ode></friction>
+        </surface>
+      </collision>
+      <visual name="visual">
+        <geometry><cylinder><radius>0.03375</radius><length>0.025</length></cylinder></geometry>
+        <material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.1 0.1 0.1 1</diffuse></material>
+      </visual>
+    </link>
+
+    <joint name="left_wheel_joint" type="revolute">
+      <parent>base_link</parent>
+      <child>left_wheel</child>
+      <axis>
+        <xyz>0 0 1</xyz>
+        <limit><lower>-1e16</lower><upper>1e16</upper></limit>
+      </axis>
+    </joint>
+
+    <joint name="right_wheel_joint" type="revolute">
+      <parent>base_link</parent>
+      <child>right_wheel</child>
+      <axis>
+        <xyz>0 0 1</xyz>
+        <limit><lower>-1e16</lower><upper>1e16</upper></limit>
+      </axis>
+    </joint>
+
+    <!-- the firmware: /cmd_vel in, wheel odometry out (same wheel constants as the firmware) -->
+    <plugin filename="gz-sim-diff-drive-system" name="gz::sim::systems::DiffDrive">
+      <left_joint>left_wheel_joint</left_joint>
+      <right_joint>right_wheel_joint</right_joint>
+      <wheel_separation>0.1714</wheel_separation>
+      <wheel_radius>0.03375</wheel_radius>
+      <max_linear_velocity>1.0</max_linear_velocity>
+      <min_linear_velocity>-1.0</min_linear_velocity>
+      <max_angular_velocity>6.0</max_angular_velocity>
+      <min_angular_velocity>-6.0</min_angular_velocity>
+      <max_linear_acceleration>1.0</max_linear_acceleration>
+      <min_linear_acceleration>-1.0</min_linear_acceleration>
+      <topic>cmd_vel</topic>
+      <odom_topic>odom_raw</odom_topic>
+      <frame_id>odom</frame_id>
+      <child_frame_id>base_footprint</child_frame_id>
+      <odom_publish_frequency>10</odom_publish_frequency>
+      <tf_topic>/tf</tf_topic>
+    </plugin>
+
+    <!-- where the robot really is (world frame) - for checking only, a real robot has no such topic -->
+    <plugin filename="gz-sim-odometry-publisher-system" name="gz::sim::systems::OdometryPublisher">
+      <odom_frame>world</odom_frame>
+      <robot_base_frame>base_footprint_true</robot_base_frame>
+      <odom_topic>ground_truth</odom_topic>
+      <tf_topic>ground_truth_tf</tf_topic>
+      <odom_publish_frequency>50</odom_publish_frequency>
+      <dimensions>2</dimensions>
+    </plugin>
+  </model>
+</sdf>

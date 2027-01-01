@@ -10,10 +10,17 @@
   <depend>launch</depend>
   <depend>launch_ros</depend>
   <depend>ament_index_python</depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>apf_pkg</exec_depend>
   <exec_depend>lidar_odom</exec_depend>
   <exec_depend>ekf_pkg</exec_depend>
   <exec_depend>odom_cmd</exec_depend>
+  <!-- only for the Gazebo simulation (launch/sim_microros_v2.launch.py) -->
+  <exec_depend>ros_gz_sim</exec_depend>
+  <exec_depend>ros_gz_bridge</exec_depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>

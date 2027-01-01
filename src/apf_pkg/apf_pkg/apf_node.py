@@ -16,10 +16,16 @@ F = -(U_att + U_rep).
 Topics
 ------
   in   /scan_filtered   sensor_msgs/LaserScan
-  in   /ekf_pred or /odom  (parameter pose_source)      robot pose
+  in   /ekf_pred or the odometry topic (parameter pose_source)   robot pose; the odometry
+       topic is /odom_raw on the MicroROS V2 (parameter odom_topic)
   in   /goal_pose       geometry_msgs/PoseStamped       (RViz "2D Goal Pose")
   out  /U_att, /U_rep   geometry_msgs/Vector3           gradients, frame of the pose
   out  /err_msg         geometry_msgs/Vector3           q - q_goal   (z = distance to the goal)
+  out  /apf_clearance   geometry_msgs/Vector3           free space around the robot's body [m]:
+                                                        x = to the nearest return all around,
+                                                        y = straight ahead (how far the robot can
+                                                        still drive on).  The controller limits
+                                                        the speed with it.
 """
 import math
 
@@ -44,15 +50,27 @@ class APFNode(Node):
 
         # ---- APF parameters ----
         self.declare_parameter('K_att', 2.0)
-        self.declare_parameter('K_rep', 0.001)
-        self.declare_parameter('Rho_knot', 0.30)       # rho_0: region of influence [m], from the robot's surface
+        # K_rep and Rho_knot decide where the robot starts to give way and where it stops
+        # approaching.  With K_att 2, d 0.15 (attraction 0.3), K_rep 0.002 and rho_0 0.35 the
+        # repulsion is 12 % of the attraction 25 cm from the body, 36 % at 20 cm and equal to it
+        # at 15.5 cm.  (With the earlier 0.001 / 0.30 it was still only 4 % at 20 cm and equal
+        # at 12.5 cm: the robot arrived at full speed and had 5 cm to react in.)
+        self.declare_parameter('K_rep', 0.002)
+        self.declare_parameter('Rho_knot', 0.35)       # rho_0: region of influence [m], from the robot's surface
         self.declare_parameter('d_goal', 0.15)         # d: quadratic field inside, conic field outside [m]
         # Distances are measured from the robot's body, not from the LiDAR axis: with rho taken
         # at the sensor the robot touches an obstacle while rho is still 0.1 m.
-        self.declare_parameter('robot_radius', 0.105)  # TurtleBot3 Burger
-        self.declare_parameter('lidar_offset_x', -0.032)
+        # Both are robot geometry and come from the robot file.  MicroROS V2
+        # (robot_bringup/config/microros_v2.yaml): robot_radius has to be measured on the car,
+        # lidar_offset_x is read from its TF tree with `ros2 run robot_bringup probe_robot`.
+        # The numbers here are only the fallback when no robot file is loaded.
+        self.declare_parameter('robot_radius', 0.105)      # [m]
+        self.declare_parameter('lidar_offset_x', -0.032)   # [m], + = in front of the wheel axis
         self.declare_parameter('rho_min', 0.02)        # rho is clamped here: 1/rho^3 must stay finite
-        self.declare_parameter('max_rep', 3.0)         # bound on |grad U_rep|
+        # Bound on |grad U_rep|.  About three times the attraction: enough to turn the robot
+        # away, not so much that it flees (with 3.0, ten times the attraction, the robot
+        # turned right round at full turn rate, drove off, came back and did it again).
+        self.declare_parameter('max_rep', 1.0)
         self.declare_parameter('min_range', 0.12)      # ignore returns from the robot itself
         self.declare_parameter('cluster_gap', 0.12)    # rays further apart belong to different obstacles [m]
         self.declare_parameter('min_cluster_points', 2)
@@ -60,7 +78,10 @@ class APFNode(Node):
         # obstacles that lie between the robot and the goal.  A pure potential field has a
         # local minimum in front of an obstacle that is straight ahead; this slides the robot
         # around it.  0 = the plain field of the report.
-        self.declare_parameter('K_tan', 0.6)
+        self.declare_parameter('K_tan', 1.0)
+        # The side on which an obstacle is passed is kept for this long after the way is free
+        # again, so that a robot that had to back off does not try the other side next time.
+        self.declare_parameter('side_hold', 4.0)       # [s]
         self.declare_parameter('rate', 20.0)           # [Hz]
         self.declare_parameter('scan_topic', '/scan_filtered')
         self.declare_parameter('scan_timeout', 1.0)    # forget obstacles when the LiDAR goes silent [s]
@@ -78,6 +99,7 @@ class APFNode(Node):
         self.cluster_gap = float(gp('cluster_gap').value)
         self.min_cluster_points = int(gp('min_cluster_points').value)
         self.k_tan = float(gp('K_tan').value)
+        self.side_hold = float(gp('side_hold').value)
         self.scan_timeout = float(gp('scan_timeout').value)
 
         # Set parameters on run-time
@@ -91,6 +113,7 @@ class APFNode(Node):
         self.scan_points = None                   # (N, 2) obstacle points, robot frame, ordered by angle
         self.scan_time = None
         self.tan_side = 0.0                       # side on which the current obstacle is passed
+        self.tan_side_time = None                 # node clock when the way was last blocked
 
         # ---- TF (only used to bring a goal given in another frame into the pose frame) ----
         self.tf_buffer = None
@@ -109,6 +132,7 @@ class APFNode(Node):
         self.u_att_pub = self.create_publisher(Vector3, '/U_att', 10)     # attractive potential gradient
         self.u_rep_pub = self.create_publisher(Vector3, '/U_rep', 10)     # repulsive potential gradient
         self.err_pub = self.create_publisher(Vector3, '/err_msg', 10)
+        self.clear_pub = self.create_publisher(Vector3, '/apf_clearance', 10)
 
         self.timer = self.create_timer(1.0 / max(1.0, float(gp('rate').value)), self.calculate_apf)
         self.get_logger().info(
@@ -231,8 +255,9 @@ class APFNode(Node):
     def repulsive_potential(self):
         """Gradient of U_rep in the frame of the pose (points TOWARDS the obstacles)."""
         b, rho_b = self.closest_obstacle_points()
+        now = self.get_clock().now().nanoseconds * 1e-9
         if len(b) == 0:
-            self.tan_side = 0.0
+            self._release_side(now)
             return np.zeros(2)
 
         yaw = self.pose.yaw
@@ -272,11 +297,12 @@ class APFNode(Node):
                 vote = sum(m * float(u[0] * goal_dir[1] - u[1] * goal_dir[0]) for u, m in blocking)
                 total = sum(m for _, m in blocking)
                 self.tan_side = 1.0 if vote >= -0.05 * total else -1.0
+            self.tan_side_time = now
             for u, m in blocking:
                 t = self.tan_side * np.array([-u[1], u[0]])      # u rotated by +-90 deg
                 grad -= self.k_tan * m * t                       # force = -gradient
         elif not blocking:
-            self.tan_side = 0.0
+            self._release_side(now)
 
         n = float(np.linalg.norm(grad))
         if n > self.max_rep:
@@ -285,7 +311,50 @@ class APFNode(Node):
         # robot frame -> frame of the pose
         return np.array([c * grad[0] - s * grad[1], s * grad[0] + c * grad[1]])
 
+    def _release_side(self, now):
+        """Forget the passing side once the way has been free for side_hold seconds."""
+        if self.tan_side != 0.0 and (self.tan_side_time is None
+                                     or abs(now - self.tan_side_time) > self.side_hold):
+            self.tan_side = 0.0
+
+    NO_OBSTACLE = 10.0          # clearance reported when nothing is in sight [m]
+
+    def clearance(self):
+        """
+        Free space around the robot's body (the circle robot_radius), from the latest scan:
+
+          nearest   to the closest return, all around
+          ahead     how far the robot can drive straight on before the circle touches a return
+
+        Returns None without a fresh scan.  The second closest return is used, so that one
+        stray reading does not stop the robot.
+        """
+        pts = self.scan_points
+        if pts is None:
+            return None
+        if self.scan_time is not None and \
+                self.get_clock().now().nanoseconds * 1e-9 - self.scan_time > self.scan_timeout:
+            return None
+        if len(pts) < 2:
+            return self.NO_OBSTACLE, self.NO_OBSTACLE
+        R = self.robot_radius
+        dist = np.hypot(pts[:, 0], pts[:, 1])
+        nearest = max(0.0, float(np.partition(dist, 1)[1]) - R)
+        lane = (pts[:, 0] > 0.0) & (np.abs(pts[:, 1]) < R)
+        ahead = self.NO_OBSTACLE
+        if int(lane.sum()) >= 2:
+            p = pts[lane]
+            free = p[:, 0] - np.sqrt(R * R - p[:, 1] ** 2)
+            ahead = max(0.0, float(np.partition(free, 1)[1]))
+        return nearest, ahead
+
     def calculate_apf(self):
+        clear = self.clearance()
+        if clear is not None:
+            msg = Vector3()
+            msg.x, msg.y, msg.z = float(clear[0]), float(clear[1]), 0.0
+            self.clear_pub.publish(msg)
+
         if not self.goal_received:
             return
         if not self.pose.received:

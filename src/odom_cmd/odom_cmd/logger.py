@@ -7,14 +7,17 @@ One row every 50 ms, plain numeric columns:
   imu_vx, imu_vy, imu_vz, imu_ax, imu_ay, imu_az, joint_stamp
 
   v, omega      commanded velocity (/cmd_vel)
-  x, y, yaw     wheel odometry (/odom)
+  x, y, yaw     wheel odometry (parameter odom_topic; /odom_raw on the MicroROS V2)
   wL, wR        /joint_states velocity of the wheel joints
   phiL, phiR    /joint_states position of the wheel joints [rad]
   joint_stamp   header stamp of that /joint_states message (robot clock)
 
-About wL / wR: on the real TurtleBot3 the velocity field of /joint_states is the wheel's
-*surface* speed in m/s, in Gazebo it is the joint speed in rad/s.  phiL / phiR are in rad in
-both; the wheel speed that is the same in both worlds is  d(phi)/d(joint_stamp).
+About the wheel columns (wL, wR, phiL, phiR, joint_stamp): they need a /joint_states that
+contains the joints wheel_left_joint and wheel_right_joint.  According to the Yahboom docs the
+MicroROS V2 publishes only its camera gimbal joints there, so on that robot these columns keep
+their start values (0 for wL / wR, nan for the others); use v, omega, the odometry and the IMU
+columns.  Where the wheel columns are filled, do not rely on the unit of wL / wR (drivers
+differ: rim speed in m/s or joint speed in rad/s); the wheel speed is d(phi)/d(joint_stamp).
 
 Changes with respect to the original logger
 -------------------------------------------
@@ -33,7 +36,8 @@ import os
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from geometry_msgs.msg import TwistStamped
+from rclpy.qos import QoSProfile, QoSReliabilityPolicy
+from geometry_msgs.msg import Twist, TwistStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import JointState
 from sensor_msgs.msg import Imu
@@ -71,14 +75,27 @@ class Logger(Node):
         self.cmd_vel_received = False
         self.robot_received = False
 
-        self.cmd_vel_sub = self.create_subscription(TwistStamped, '/cmd_vel', self.cmd_vel_callback, 10)
-        # Subscribe to Odometry to get current Pose
-        self.odom_sub = self.create_subscription(Odometry, '/odom', self.odom_callback, 100)
+        # Robot specific, set by the robot file.  MicroROS V2: plain Twist on /cmd_vel
+        # (cmd_vel_stamped: false) and wheel odometry on /odom_raw.
+        self.declare_parameter('cmd_vel_stamped', True)
+        self.declare_parameter('cmd_vel_topic', '/cmd_vel')
+        self.declare_parameter('odom_topic', '/odom')
+        cmd_type = TwistStamped if self.get_parameter('cmd_vel_stamped').value else Twist
+        self.cmd_vel_sub = self.create_subscription(
+            cmd_type, self.get_parameter('cmd_vel_topic').value, self.cmd_vel_callback, 10)
+        # Subscribe to Odometry to get current Pose.  Best-effort, as the MicroROS V2 firmware
+        # publishes /odom_raw (a reliable subscription would receive nothing from it).
+        self.odom_sub = self.create_subscription(
+            Odometry, self.get_parameter('odom_topic').value, self.odom_callback,
+            QoSProfile(depth=100, reliability=QoSReliabilityPolicy.BEST_EFFORT))
         # Subscribe to joint_states
         self.joint_state_sub = self.create_subscription(
             JointState, '/joint_states', self.joint_states_callback, 100)
         # Subscribe to imu
-        self.imu_sub = self.create_subscription(Imu, '/imu', self.imu_callback, 100)
+        # Best-effort for the same reason: the MicroROS V2 publishes /imu best-effort (20 Hz).
+        self.imu_sub = self.create_subscription(
+            Imu, '/imu', self.imu_callback,
+            QoSProfile(depth=100, reliability=QoSReliabilityPolicy.BEST_EFFORT))
 
         os.makedirs(logs_dir, exist_ok=True)
         timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -96,7 +113,7 @@ class Logger(Node):
         self.timer = self.create_timer(0.05, self.log_data)   # 20 Hz
 
     def cmd_vel_callback(self, msg):
-        self.cmd_vel = msg
+        self.cmd_vel.twist = msg.twist if hasattr(msg, 'twist') else msg
         self.cmd_vel_received = True
 
     def odom_callback(self, msg):

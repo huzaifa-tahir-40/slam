@@ -1,0 +1,25 @@
+# Robot parameter file: TurtleBot3 Burger (real robot and Gazebo), ROS 2 Jazzy.
+#
+# The launch files default to the Yahboom MicroROS V2, so this robot has to be named:
+#   ros2 launch robot_bringup bringup.launch.py robot:=turtlebot3_burger
+# (also for its Gazebo simulation, with use_sim_time:=true, and for bags recorded on it).
+# The values equal the defaults built into the nodes, so robot:=none does the same.
+
+/**:
+  ros__parameters:
+    odom_topic: /odom
+    cmd_vel_topic: /cmd_vel
+    cmd_vel_stamped: true      # geometry_msgs/TwistStamped
+
+    lidar_offset_x: -0.032     # the LDS sits 32 mm behind the wheel axis
+    lidar_yaw: 0.0
+
+    min_range: 0.12
+    # max_range: node defaults (ICP 8.0 m, mapping 6.0 m)
+
+    wheel_radius: 0.033
+    wheel_separation: 0.160
+    robot_radius: 0.105
+
+    v_max: 0.18
+    w_max: 1.5

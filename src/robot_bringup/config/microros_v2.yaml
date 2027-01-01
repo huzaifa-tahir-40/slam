@@ -1,0 +1,81 @@
+# Robot parameter file: Yahboom MicroROS V2 robot car (ESP32-S3 + micro-ROS, T-mini Plus LiDAR).
+#
+# This is the default robot of every launch file (launch argument robot:=microros_v2), so
+#   ros2 launch robot_bringup bringup.launch.py
+# already uses it.
+#
+# The "/**" section is given to every node; a node only takes the parameters it declares.
+# A node-name section below it overrides single nodes.  Launch arguments override this file.
+#
+# Source of the values
+#   [doc]    Yahboom documentation (https://www.yahboom.net/study/MicroROS-V2)
+#   [probe]  NOT known yet - placeholder.  Run, with the robot connected:
+#                ros2 run robot_bringup probe_robot
+#            and copy the values it prints into this file.
+#   [measure] NOT known yet - placeholder.  Measure on the robot with a ruler.
+#   [tune]   starting value, to be tuned on the robot
+
+/**:
+  ros__parameters:
+    # ---- topics --------------------------------------------------------------------------
+    # /odom_raw = wheel odometry from the encoders (best-effort, 10 Hz).            [doc]
+    # Do NOT use /odom here: on this robot /odom is already the output of Yahboom's own
+    # robot_localization filter (wheel odometry + IMU).
+    odom_topic: /odom_raw
+    # /cmd_vel is a plain geometry_msgs/Twist on this robot (reliable; the firmware accepts
+    # linear.x within +-1.0 m/s and angular.z within +-6.0 rad/s).                       [doc]
+    cmd_vel_topic: /cmd_vel
+    cmd_vel_stamped: false
+    # /imu = the robot's IMU (best-effort, 20 Hz).                                       [doc]
+    # Both EKF nodes take the TURN RATE of their prediction from its gyro (z axis) and only
+    # the distance from /odom_raw: wheels that slip (robot held by an obstacle) turn the
+    # odometry heading but not the gyro.  Without /imu messages the nodes say so and use the
+    # wheels.  gyro_scale: -1.0 if the heading of /ekf_pred turns the wrong way (IMU mounted
+    # with z down); use_gyro: false goes back to the wheels.
+    imu_topic: /imu
+    use_gyro: true
+    gyro_scale: 1.0
+
+    # ---- LiDAR mounting, in the robot frame (base_footprint) -------------------------------
+    lidar_offset_x: 0.0        # x of the LiDAR centre, + = in front of the wheel axis [m]  [probe]
+    lidar_yaw: 0.0             # direction of the LiDAR's 0-degree ray [rad]; 3.14159 if it
+                               # points backwards                                         [probe]
+
+    # ---- LiDAR ranges (T-mini Plus: 0.05 - 12 m, 10 Hz, 0.54 deg)                       [doc]
+    min_range: 0.15            # drops returns from the robot's own body                 [tune]
+    max_range: 8.0
+
+    # ---- chassis (differential drive) ------------------------------------------------------
+    # Values of the robot's firmware (Yahboom course pages "Pid Motor Speed Control" and
+    # "Robot Kinematics Analysis Theory"): WHEEL_DIAMETER 67.5 mm, ROBOT_WIDTH 0.1714 m.
+    # Only ekf_node / ekf_with_mapping read them.  The firmware itself turns the encoder pulses
+    # into /odom_raw (with its own factory calibration factors), so with input_source = odom
+    # these two values cancel out of the predicted pose and only scale the small wheel-speed
+    # term of the process noise.  They would matter with input_source = joint_states, which
+    # this robot cannot use (it publishes no wheel encoder angles).
+    wheel_radius: 0.03375      # 67.5 mm / 2 [m]                                         [doc]
+    wheel_separation: 0.1714   # between the centres of the two wheels [m]               [doc]
+    # Circle around the wheel axis that contains the whole robot, for obstacle avoidance.
+    # NOT in the documentation.  0.19 comes from the run of 2027-01-01: with 0.12 the planner
+    # still counted 7 cm of free space when the body was already touching the obstacle (the
+    # robot turned at a third of the commanded rate until it came free), so the body reaches
+    # about 0.12 + 0.07 m from the point the LiDAR ranges are measured from.  Part of that can
+    # be a LiDAR that does not sit over the wheel axis (lidar_offset_x above is still 0) or an
+    # obstacle that is wider near the floor than at the height of the LiDAR.
+    # Measure it to be sure: furthest corner of the body (wheels included) from the mid-point
+    # between the wheels, plus 1 - 2 cm.                                            [measure]
+    robot_radius: 0.19
+
+    # ---- speed limits of the potential-field controller ----------------------------------
+    # the firmware stops the motors when no /cmd_vel arrives for 1.5 s                   [doc]
+    v_max: 0.15                # [m/s]                                                   [tune]
+    w_max: 1.2                 # [rad/s]                                                 [tune]
+
+# The EKF process noise (slip_noise_*, q_wheel) and the ICP covariance settings have NOT been
+# tuned on this robot yet: the nodes run with their built-in starting values.  Tune them here
+# once the robot runs.  First candidate: the heading of /odom_raw comes from the wheel
+# encoders alone, which calls for a larger heading slip noise than the built-in 2e-4:
+#
+# ekf_node:
+#   ros__parameters:
+#     slip_noise_rot: 4.0e-4

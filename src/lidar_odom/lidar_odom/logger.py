@@ -19,7 +19,7 @@ from rclpy.node import Node
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from nav_msgs.msg import Odometry
 
-from lidar_odom.se2 import stamp_to_sec, workspace_dir, yaw_from_quaternion
+from lidar_odom.se2 import odom_qos, stamp_to_sec, workspace_dir, yaw_from_quaternion
 
 
 class Logger(Node):
@@ -45,7 +45,9 @@ class Logger(Node):
         self.icp_received = False
 
         # Subscribe to Odometry to get current Pose
-        self.odom_sub = self.create_subscription(Odometry, '/odom', self.odom_callback, 100)
+        self.declare_parameter('odom_topic', '/odom')
+        self.odom_sub = self.create_subscription(
+            Odometry, self.get_parameter('odom_topic').value, self.odom_callback, odom_qos(100))
         columns = ['time', 'x_odom', 'y_odom', 'yaw_odom']
         if self.LOG_ICP:
             # Subscribe to ICP to get current Pose

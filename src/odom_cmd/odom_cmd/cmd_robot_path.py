@@ -34,7 +34,7 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
-from geometry_msgs.msg import TwistStamped
+from geometry_msgs.msg import Twist, TwistStamped
 
 
 class ClosedLoopDriver(Node):
@@ -52,6 +52,9 @@ class ClosedLoopDriver(Node):
         self.declare_parameter('radius', 0.5)                 # m, circle only
         self.declare_parameter('control_rate', 20.0)          # Hz
         self.declare_parameter('cmd_vel_topic', '/cmd_vel')
+        # MicroROS V2: false, set by its robot file - the firmware takes a plain
+        # geometry_msgs/Twist.  true publishes TwistStamped.
+        self.declare_parameter('cmd_vel_stamped', True)
         self.declare_parameter('frame_id', 'base_link')
         self.declare_parameter('pause_between_segments', 0.0) # s, optional dwell (e.g. to let wheel jerk settle)
         self.declare_parameter('start_delay', 1.0)            # s, zero command before the path starts
@@ -65,6 +68,7 @@ class ClosedLoopDriver(Node):
         self.radius = float(self.get_parameter('radius').value)
         self.control_rate = float(self.get_parameter('control_rate').value)
         self.cmd_vel_topic = self.get_parameter('cmd_vel_topic').value
+        self.cmd_vel_stamped = bool(self.get_parameter('cmd_vel_stamped').value)
         self.frame_id = self.get_parameter('frame_id').value
         self.pause_between = float(self.get_parameter('pause_between_segments').value)
         self.start_delay = max(0.0, float(self.get_parameter('start_delay').value))
@@ -79,7 +83,8 @@ class ClosedLoopDriver(Node):
             raise ValueError('linear_speed, angular_speed, radius and control_rate must be positive.')
 
         # Publisher
-        self.pub = self.create_publisher(TwistStamped, self.cmd_vel_topic, 10)
+        self.pub = self.create_publisher(
+            TwistStamped if self.cmd_vel_stamped else Twist, self.cmd_vel_topic, 10)
 
         # Build the segment plan
         # Each segment: (linear_x, angular_z, duration_seconds)
@@ -166,11 +171,15 @@ class ClosedLoopDriver(Node):
 
     # ------------------------------------------------------------------
     def _publish(self, v, w):
-        msg = TwistStamped()
-        msg.header.stamp = self.get_clock().now().to_msg()
-        msg.header.frame_id = self.frame_id
-        msg.twist.linear.x = float(v)
-        msg.twist.angular.z = float(w)
+        if self.cmd_vel_stamped:
+            msg = TwistStamped()
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = self.frame_id
+            twist = msg.twist
+        else:
+            msg = twist = Twist()
+        twist.linear.x = float(v)
+        twist.angular.z = float(w)
         self.pub.publish(msg)
 
 

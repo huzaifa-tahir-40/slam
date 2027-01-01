@@ -7,12 +7,24 @@ Turns the potential-field force into velocity commands (report section 5.1.3).
     v       = min(Kv |F|, v_max) * max(0, cos e_theta)
     omega   = clip(Kw e_theta, +-w_max)
 
+and, from the free space the planner reports on /apf_clearance:
+
+    v      <= (free distance straight ahead - stop_distance) / time_to_obstacle
+    |omega| is reduced next to an obstacle
+
+The force alone brakes too late: it only turns against the robot a few centimetres before the
+obstacle, and a robot that arrives at full speed is already past that point when it stops.
+
 Topics
 ------
   in   /U_att, /U_rep   geometry_msgs/Vector3     gradients from apf_node
   in   /err_msg         geometry_msgs/Vector3     q - q_goal (z = distance to the goal)
-  in   /ekf_pred or /odom  (parameter pose_source)   robot pose - MUST be the source apf_node uses
-  out  /cmd_vel         geometry_msgs/TwistStamped
+  in   /apf_clearance   geometry_msgs/Vector3     x = free space to the nearest obstacle,
+                                                  y = free distance straight ahead [m]
+  in   /ekf_pred or the odometry topic (parameter pose_source; the odometry topic is
+       /odom_raw on the MicroROS V2)                robot pose - MUST be the source apf_node uses
+  out  /cmd_vel         geometry_msgs/Twist on the MicroROS V2 (cmd_vel_stamped:=false, set by
+                        its robot file); geometry_msgs/TwistStamped with cmd_vel_stamped:=true
 """
 import math
 import signal
@@ -25,7 +37,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 from rcl_interfaces.msg import SetParametersResult
-from geometry_msgs.msg import Vector3, TwistStamped
+from geometry_msgs.msg import Vector3, Twist, TwistStamped
 
 from apf_pkg.utils import PoseSource, wrap_angle
 
@@ -43,16 +55,34 @@ class ForceToCmdVel(Node):
         # without smoothing that goes straight into omega.
         self.declare_parameter('alpha', 0.25)
         self.declare_parameter('move', False)              # False: compute but command zero velocity
-        self.declare_parameter('v_max', 0.18)              # [m/s]   (Burger: 0.22)
-        self.declare_parameter('w_max', 1.5)               # [rad/s] (Burger: 2.84)
+        # Speed limits.  MicroROS V2: 0.15 m/s and 1.2 rad/s from its robot file.  Its firmware
+        # accepts up to 1.0 m/s and 6.0 rad/s and stops the motors by itself when no command
+        # has arrived for 1.5 - 2 s.
+        self.declare_parameter('v_max', 0.18)              # [m/s]
+        self.declare_parameter('w_max', 1.5)               # [rad/s]
         self.declare_parameter('goal_tolerance', 0.04)     # stop inside this distance [m]
         self.declare_parameter('resume_tolerance', 0.08)   # move again only beyond this distance [m]
         self.declare_parameter('timeout', 0.5)             # stop when force / pose are older [s]
         self.declare_parameter('max_lin_acc', 0.5)         # [m/s^2]
+        # Speed limit before obstacles: never faster than would reach the obstacle straight
+        # ahead in time_to_obstacle seconds, and no forward motion at all inside stop_distance
+        # (both measured from the robot's body, the circle robot_radius).
+        self.declare_parameter('time_to_obstacle', 1.5)    # [s]
+        self.declare_parameter('stop_distance', 0.03)      # [m]
+        # Turning next to an obstacle: the turn rate limit falls from w_max at
+        # slow_turn_distance to min_turn_fraction * w_max at contact.
+        self.declare_parameter('slow_turn_distance', 0.15)  # [m]
+        self.declare_parameter('min_turn_fraction', 0.4)
         self.declare_parameter('cmd_frame_id', 'base_link')
         self.declare_parameter('rate', 20.0)               # [Hz]
+        # Type of /cmd_vel.  The MicroROS V2 firmware subscribes to a plain geometry_msgs/Twist,
+        # so its robot file sets cmd_vel_stamped: false.  With true (the default) the node
+        # publishes TwistStamped, which that robot does not receive.
+        self.declare_parameter('cmd_vel_stamped', True)
+        self.declare_parameter('cmd_vel_topic', '/cmd_vel')
 
         gp = self.get_parameter
+        self.cmd_vel_stamped = bool(gp('cmd_vel_stamped').value)
         self.Kv = float(gp('Kv').value)
         self.Kw = float(gp('Kw').value)
         self.alpha = min(1.0, max(0.01, float(gp('alpha').value)))
@@ -63,6 +93,10 @@ class ForceToCmdVel(Node):
         self.resume_tolerance = max(float(gp('resume_tolerance').value), self.goal_tolerance)
         self.timeout = float(gp('timeout').value)
         self.max_lin_acc = float(gp('max_lin_acc').value)
+        self.time_to_obstacle = max(0.1, float(gp('time_to_obstacle').value))
+        self.stop_distance = float(gp('stop_distance').value)
+        self.slow_turn_distance = max(1e-3, float(gp('slow_turn_distance').value))
+        self.min_turn_fraction = min(1.0, max(0.05, float(gp('min_turn_fraction').value)))
         self.cmd_frame_id = gp('cmd_frame_id').value
         self.dt = 1.0 / max(1.0, float(gp('rate').value))
         self.add_on_set_parameters_callback(self.parameter_callback)
@@ -74,6 +108,9 @@ class ForceToCmdVel(Node):
         self.rep_time = None
         self.goal_dist = None
         self.err_time = None
+        self.clear_near = None              # free space to the nearest obstacle [m]
+        self.clear_ahead = None             # free distance straight ahead [m]
+        self.clear_time = None
 
         # Robot pose (same source as apf_node)
         self.pose = PoseSource(self)
@@ -87,9 +124,11 @@ class ForceToCmdVel(Node):
         self.att_sub = self.create_subscription(Vector3, '/U_att', self.att_callback, 10)
         self.rep_sub = self.create_subscription(Vector3, '/U_rep', self.rep_callback, 10)
         self.err_sub = self.create_subscription(Vector3, '/err_msg', self.err_callback, 10)
+        self.clear_sub = self.create_subscription(Vector3, '/apf_clearance', self.clear_callback, 10)
 
         # Publish the required robot velocity
-        self.cmd_pub = self.create_publisher(TwistStamped, '/cmd_vel', 10)
+        self.cmd_pub = self.create_publisher(
+            TwistStamped if self.cmd_vel_stamped else Twist, gp('cmd_vel_topic').value, 10)
         self.timer = self.create_timer(self.dt, self.publish_cmd_vel)
 
         self.get_logger().info(
@@ -129,13 +168,22 @@ class ForceToCmdVel(Node):
         self.goal_dist = math.hypot(msg.x, msg.y)
         self.err_time = self._now()
 
+    def clear_callback(self, msg):
+        self.clear_near = float(msg.x)
+        self.clear_ahead = float(msg.y)
+        self.clear_time = self._now()
+
     def _publish(self, v, omega):
-        cmd = TwistStamped()
-        cmd.header.stamp = self.get_clock().now().to_msg()
-        cmd.header.frame_id = self.cmd_frame_id
-        cmd.twist.linear.x = float(v)
-        cmd.twist.linear.y = 0.0
-        cmd.twist.angular.z = float(omega)
+        if self.cmd_vel_stamped:
+            cmd = TwistStamped()
+            cmd.header.stamp = self.get_clock().now().to_msg()
+            cmd.header.frame_id = self.cmd_frame_id
+            twist = cmd.twist
+        else:
+            cmd = twist = Twist()
+        twist.linear.x = float(v)
+        twist.linear.y = 0.0
+        twist.angular.z = float(omega)
         self.cmd_pub.publish(cmd)
         self.v_prev = float(v)
 
@@ -200,8 +248,22 @@ class ForceToCmdVel(Node):
         # forward speed only as far as the robot points along the force: with a large heading
         # error a differential drive must turn first, not drive away in the wrong direction
         v = min(self.Kv * force_mag, self.v_max) * max(0.0, math.cos(err_theta))
+        w_limit = self.w_max
+
+        # ---- free space: slow down before an obstacle, turn more slowly next to one ----
+        if self.clear_time is not None:
+            if now - self.clear_time > 2.0 * self.timeout:
+                # the planner reported free space before and does not any more: the LiDAR is silent
+                if self.was_moving:
+                    self.get_logger().warn('No LiDAR data (no /apf_clearance): stopping.')
+                self._stop()
+                return
+            v = min(v, max(0.0, self.clear_ahead - self.stop_distance) / self.time_to_obstacle)
+            w_limit *= float(np.clip(self.clear_near / self.slow_turn_distance,
+                                     self.min_turn_fraction, 1.0))
+
         v = min(v, self.v_prev + self.max_lin_acc * self.dt)          # gentle start
-        omega = float(np.clip(self.Kw * err_theta, -self.w_max, self.w_max))
+        omega = float(np.clip(self.Kw * err_theta, -w_limit, w_limit))
 
         self._publish(v, omega)
         self.was_moving = True

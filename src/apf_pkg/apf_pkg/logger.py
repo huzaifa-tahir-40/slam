@@ -5,7 +5,10 @@ One row every 50 ms, plain numeric columns:
 
   time, U_att_x, U_att_y, U_rep_x, U_rep_y, err_x, err_y, dist,
   v, omega, x, y, yaw, x_odom, y_odom, yaw_odom, wL, wR,
-  imu_wx, imu_wy, imu_wz, imu_ax, imu_ay, imu_az
+  imu_wx, imu_wy, imu_wz, imu_ax, imu_ay, imu_az, clear_near, clear_ahead
+
+  clear_near, clear_ahead   free space the planner sees around the robot's body [m]: to the
+                            nearest obstacle, and straight ahead
 
   x, y, yaw           pose the planner and the controller use (pose_source: EKF or odometry)
   x_odom, ...         raw wheel odometry, for comparison
@@ -29,12 +32,12 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from geometry_msgs.msg import Vector3
-from geometry_msgs.msg import TwistStamped
+from geometry_msgs.msg import Twist, TwistStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import JointState
 from sensor_msgs.msg import Imu
 
-from apf_pkg.utils import PoseSource, workspace_dir, yaw_from_quaternion
+from apf_pkg.utils import PoseSource, cmd_vel_twist, odom_qos, workspace_dir, yaw_from_quaternion
 
 
 class Logger(Node):
@@ -54,6 +57,8 @@ class Logger(Node):
         self.imu_w = [0.0, 0.0, 0.0]
         self.imu_a = [0.0, 0.0, 0.0]
 
+        self.clear = [float('nan'), float('nan')]      # free space: nearest, straight ahead [m]
+
         self.cmd_vel = TwistStamped()
         self.u_att_received = False
         self.u_rep_received = False
@@ -65,11 +70,20 @@ class Logger(Node):
         self.u_att_sub = self.create_subscription(Vector3, '/U_att', self.u_att_callback, 10)
         self.u_rep_sub = self.create_subscription(Vector3, '/U_rep', self.u_rep_callback, 10)
         self.error_sub = self.create_subscription(Vector3, '/err_msg', self.error_callback, 10)
-        self.cmd_vel_sub = self.create_subscription(TwistStamped, '/cmd_vel', self.cmd_vel_callback, 10)
-        self.odom_sub = self.create_subscription(Odometry, '/odom', self.odom_callback, 100)
+        self.clear_sub = self.create_subscription(Vector3, '/apf_clearance', self.clear_callback, 10)
+        # robot specific: type of /cmd_vel and name of the wheel odometry (see robot_bringup/config)
+        self.declare_parameter('cmd_vel_stamped', True)
+        self.declare_parameter('cmd_vel_topic', '/cmd_vel')
+        cmd_type = TwistStamped if self.get_parameter('cmd_vel_stamped').value else Twist
+        self.cmd_vel_sub = self.create_subscription(
+            cmd_type, self.get_parameter('cmd_vel_topic').value, self.cmd_vel_callback, 10)
+        # 'odom_topic' is declared by PoseSource
+        self.odom_sub = self.create_subscription(
+            Odometry, self.get_parameter('odom_topic').value, self.odom_callback, odom_qos(100))
         self.joint_state_sub = self.create_subscription(
             JointState, '/joint_states', self.joint_states_callback, 10)
-        self.imu_sub = self.create_subscription(Imu, '/imu', self.imu_callback, 10)
+        # Best-effort like the odometry: the MicroROS V2 publishes /imu best-effort (20 Hz)
+        self.imu_sub = self.create_subscription(Imu, '/imu', self.imu_callback, odom_qos(10))
 
         os.makedirs(logs_dir, exist_ok=True)
         timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -85,6 +99,7 @@ class Logger(Node):
             'v', 'omega', 'x', 'y', 'yaw',
             'x_odom', 'y_odom', 'yaw_odom', 'wL', 'wR',
             'imu_wx', 'imu_wy', 'imu_wz', 'imu_ax', 'imu_ay', 'imu_az',
+            'clear_near', 'clear_ahead',
         ])
         self.get_logger().info(f'Logging to {filepath}')
 
@@ -102,8 +117,11 @@ class Logger(Node):
         self.error = msg
         self.error_received = True
 
+    def clear_callback(self, msg):
+        self.clear = [msg.x, msg.y]
+
     def cmd_vel_callback(self, msg):
-        self.cmd_vel = msg
+        self.cmd_vel.twist = cmd_vel_twist(msg)
 
     def odom_callback(self, msg):
         self.q_odom = [msg.pose.pose.position.x, msg.pose.pose.position.y]
@@ -143,6 +161,7 @@ class Logger(Node):
             self.q_odom[0], self.q_odom[1], self.yaw_odom,
             self.left_wheel_vel, self.right_wheel_vel,
             *self.imu_w, *self.imu_a,
+            *self.clear,
         ])
         self.file.flush()
 

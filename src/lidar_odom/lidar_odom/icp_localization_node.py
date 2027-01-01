@@ -5,7 +5,8 @@ map and publishes the robot pose in the map frame (report section 4.1.3).
 Topics
 ------
   in   /scan_filtered   sensor_msgs/LaserScan
-  in   /odom            nav_msgs/Odometry             (motion between scans -> initial guess)
+  in   /odom_raw        nav_msgs/Odometry             (motion between scans -> initial guess;
+                                                      MicroROS V2 topic, parameter odom_topic)
   in   /map_reference   sensor_msgs/PointCloud2       (static map from map_loader, latched)
   in   /ekf_pred        PoseWithCovarianceStamped     (optional initial guess)
   out  /icp/pose        PoseWithCovarianceStamped     (stamp = stamp of the scan)
@@ -33,7 +34,7 @@ from nav_msgs.msg import Odometry
 from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
 
 from lidar_odom.icp import icp_2d, build_tree
-from lidar_odom.se2 import (PoseBuffer, scan_to_points, se2_between, se2_compose, stamp_to_sec,
+from lidar_odom.se2 import (PoseBuffer, odom_qos, scan_to_points, se2_between, se2_compose, stamp_to_sec,
                             sweep_twist, wrap_angle, yaw_from_quaternion, quaternion_from_yaw)
 
 
@@ -67,7 +68,8 @@ class ICPLocalizationNode(Node):
         # these values make the reported sigma about 9 mm / 4 mrad.
         self.declare_parameter('cov_floor_xy', 2.5e-5)    # (5 mm)^2
         self.declare_parameter('cov_floor_theta', 1.0e-5)   # (3.2 mrad)^2
-        self.declare_parameter('lidar_offset_x', -0.032)  # base -> LiDAR, TurtleBot3 Burger
+        # base -> LiDAR along x [m].  MicroROS V2: from its robot file (read with probe_robot)
+        self.declare_parameter('lidar_offset_x', -0.032)
         self.declare_parameter('deskew', False)           # see se2.scan_to_points
         self.declare_parameter('min_range', 0.12)
         self.declare_parameter('max_range', 8.0)
@@ -123,7 +125,8 @@ class ICPLocalizationNode(Node):
         self.map_sub = self.create_subscription(PointCloud2, self.map_topic, self.map_callback, map_qos)
         self.scan_sub = self.create_subscription(
             LaserScan, self.scan_topic, self.scan_callback, qos_profile_sensor_data)
-        self.odom_sub = self.create_subscription(Odometry, self.odom_topic, self.odom_callback, 50)
+        self.odom_sub = self.create_subscription(
+            Odometry, self.odom_topic, self.odom_callback, odom_qos(50))
         self.ekf_sub = self.create_subscription(
             PoseWithCovarianceStamped, self.ekf_topic, self.ekf_callback, 10)
 
